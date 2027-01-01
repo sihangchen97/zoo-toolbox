@@ -405,3 +405,10 @@ def test_list_task_from_before_meta(home):
     (home / "tmux" / f"{s}.log").write_text("old\n")
     (home / "tmux" / f"{s}.done").write_text("0\n")
     assert f"DONE | {s} |" in call(home, action="list")
+
+
+def test_registry_file_is_not_a_task(home):
+    call(home, action="launch", session=unique(), command="echo x", cwd=str(home))
+    assert "LOST" not in call(home, action="list")
+    assert "reserved" in call(home, action="launch", session="tasks_registry", command="echo x", cwd=str(home))
+    assert read(home, "tasks_registry.log").count("echo x") == 1

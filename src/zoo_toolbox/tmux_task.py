@@ -495,7 +495,7 @@ def list_action() -> str:
     names: list[str] = []
     try:
         for f in d.iterdir():
-            if f.name.endswith(".log"):
+            if f.name.endswith(".log") and f.name != REGISTRY_NAME:
                 names.append(f.name[: -len(".log")])
     except OSError:
         pass
@@ -573,6 +573,8 @@ def _run(action: str, session: str | None = None, command: str | None = None,
                 f"Error: session is required for {action} and must match "
                 "[a-z0-9_-] (1..64 chars, no dots or uppercase)"
             )
+        if f"{session}.log" == REGISTRY_NAME:  # its log would overwrite the launch history
+            return f"Error: session name {session} is reserved"
         if action == "launch":
             return launch(session, command, cwd, note)
         if action == "status":
