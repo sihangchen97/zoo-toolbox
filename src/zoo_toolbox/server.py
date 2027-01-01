@@ -17,6 +17,7 @@ the RETURN of a wait is the continue signal.
 from __future__ import annotations
 
 import sys
+from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 
@@ -115,8 +116,10 @@ def build_server() -> MCPServer:
                                 until_port=until_port, until_command=until_command)
 
     @server.tool(description=NOTIFY_DESC)
-    def notify(action: str, watch: dict | None = None, id: str | None = None,
+    def notify(action: str, watch: dict[str, Any] | None = None, id: str | None = None,
                n: int | None = None, project: str | None = None) -> str:
+        # dict[str, Any] (not bare dict): the MCP schema must stay an OPEN object,
+        # or clients strip every watch field before it reaches the server.
         """action: start (needs watch) | status | cancel (needs id) | outbox (n = lines) |
         prompts | done (needs id).
 

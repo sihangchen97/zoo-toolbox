@@ -38,6 +38,11 @@ def test_tool_schemas(home):
     assert set(w["properties"]) == {"seconds", "until_file", "until_match", "until_port", "until_command"}
     assert n["required"] == ["action"]
     assert set(n["properties"]) == {"action", "watch", "id", "n", "project"}
+    # Regression: watch must stay an OPEN object. A closed `{}` schema (what a
+    # bare `dict` generates) makes clients strip every field before it reaches
+    # the server, so `start` always failed with "watch.message is required".
+    for sub in n["properties"]["watch"].get("anyOf", [n["properties"]["watch"]]):
+        assert sub.get("additionalProperties") is not False, "watch schema must stay open"
 
 
 def test_call_roundtrip(home):
