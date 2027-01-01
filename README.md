@@ -59,6 +59,10 @@ host 检测/`bash -n` 预检/registry 全部保留；`wait-for.ts` 的 4MB 回�
 项目里不用放任何配置；`.roo/toolbox/` 首次使用时自建，并自带 `.gitignore`。
 多文件夹窗口只认第一个文件夹；没打开文件夹时 `tmux_task`（peek 除外）/`notify` 不可用。
 
+**更新代码**：`uvx` 按 `@main` 拉的是缓存，push 新代码后**正在运行的 server 不会自动更新** ——
+改完 push，重启 IDE（或 MCP server）后下次启动才会拉到新代码；要立刻生效可临时在 args 里加
+`--refresh`。
+
 手机推送：在启动 VS Code server 的环境里设 `NTFY_URL=https://ntfy.sh/<topic>`（不写进
 仓库；topic 是公开的，用难猜的名字）。不设则只有 wall + outbox；`watch.topic` 可按条覆盖。
 `timeout: 900` = 600s 上限 + 余量。`alwaysAllow: ["*"]` 意味着 `tmux_task` /
