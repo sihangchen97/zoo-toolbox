@@ -102,3 +102,30 @@ def test_fire_labeled_with_its_own_project(monkeypatch):
     assert "| beta | n1 |" in b
     assert "project=beta" in b
     notify.reset_for_tests()
+
+
+def test_concurrent_starts_get_distinct_ids(home):
+    """Regression: MCP calls are concurrent — two start()s racing must not mint
+    the same watcher id (the registry is keyed by id, a collision clobbers)."""
+    results = []
+    barrier = threading.Barrier(4)
+
+    def starter(i):
+        barrier.wait()
+        results.append(notify.run("start", watch={"at_seconds": 3600, "message": f"m{i}"}))
+
+    ts = [threading.Thread(target=starter, args=(i,)) for i in range(4)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    import re
+    ids = [re.match(r"watcher (n\d+)", r).group(1) for r in results]
+    assert len(ids) == len(set(ids)), f"ids collided: {ids}"
+    assert len(ids) == 4
+    # all four are pending in the registry
+    import json
+    ws = json.loads((home / "notify" / "watchers.json").read_text())
+    assert {w["id"] for w in ws} == set(ids)
+    for w in ws:
+        notify.run("cancel", id=w["id"])

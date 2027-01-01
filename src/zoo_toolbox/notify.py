@@ -36,6 +36,7 @@ import re
 import subprocess
 import threading
 import time
+import uuid
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -88,8 +89,11 @@ def _load_watchers(home: Path) -> list[dict]:
 
 
 def _save_watchers(items: list[dict], home: Path) -> None:
+    # unique tmp: persist is now serialized under the manager lock, but a
+    # fixed tmp name would still let a crashed prior run's file, or any
+    # off-lock caller, collide with this one on os.replace.
     p = _watchers_file(home)
-    tmp = p.with_suffix(".json.tmp")
+    tmp = p.with_name(f".{p.name}.tmp-{threading.get_ident()}-{uuid.uuid4().hex[:8]}")
     tmp.write_text(json.dumps(items, ensure_ascii=False, indent=1))
     os.replace(tmp, p)
 
@@ -259,8 +263,12 @@ class WatcherManager:
 
     # ── ids / registry plumbing ───────────────────────────────────────
     def _new_id(self) -> str:
-        self._seq += 1
-        return f"n{self._seq}"
+        # MCP handles calls concurrently: the id must be minted under the
+        # lock, or two start() calls race on _seq and clobber each other's
+        # watcher in the registry (dict is keyed by id).
+        with self._lock:
+            self._seq += 1
+            return f"n{self._seq}"
 
     def _register(self, rec: dict) -> _Watcher:
         cs = None
@@ -278,9 +286,12 @@ class WatcherManager:
         return w
 
     def _persist(self) -> None:
+        # snapshot AND write under the same lock: two concurrent start()s each
+        # persist, and letting the write out of the lock lets a slower thread
+        # land an older snapshot last (or collide on the tmp path).
         with self._lock:
             items = sorted(self._watchers.values(), key=lambda w: _seq_of(w.rec["id"]))
-        _save_watchers([w.rec for w in items], self.home)
+            _save_watchers([w.rec for w in items], self.home)
 
     # ── worker ────────────────────────────────────────────────────────
     def _spawn(self, rec: dict) -> _Watcher:
