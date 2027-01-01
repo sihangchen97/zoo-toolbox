@@ -23,6 +23,7 @@ packages = ["src/zoo_toolbox"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+tmp_path_retention_policy = "failed"   # the big-log tests write ~70 MB per run
 
 # ── 开发态：pixi（本仓库内；分发走 uvx，见 README） ─────────────────────
 [tool.pixi.workspace]

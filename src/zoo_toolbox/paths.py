@@ -108,10 +108,10 @@ def project_name_for(root: Path) -> str:
     context) can label a push with the project it actually belongs to — not
     whatever a concurrent/preceding request left in the ContextVar.
     """
+    if root == _fallback_root():  # before the name rule: it also ends in .roo/toolbox
+        return "no-workspace"
     if root.name == "toolbox":
         return (root.parent.name if root.parent.name != ".roo" else root.parent.parent.name) or "no-workspace"
-    if root == _fallback_root():
-        return "no-workspace"
     return root.name or "no-workspace"
 
 
@@ -123,6 +123,16 @@ def project_name() -> str:
 def known_projects() -> dict[str, str]:
     """name -> workspace (registry as-is; for the `project` hint in errors)."""
     return dict(_registry().get("projects") or {})
+
+
+def all_roots() -> list[Path]:
+    """Every state root this server may serve: the env pin alone, or the
+    default + the shared fallback + every registered project."""
+    roots = [home()]
+    if not os.environ.get("ZOO_TOOLBOX_HOME"):
+        roots.append(_fallback_root())
+        roots += [Path(ws).expanduser().absolute() / ".roo" / "toolbox" for ws in known_projects().values()]
+    return list(dict.fromkeys(roots))
 
 
 def check_project(name: str | None) -> str | None:

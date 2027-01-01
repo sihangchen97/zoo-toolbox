@@ -40,7 +40,7 @@ TMUX_TASK_DESC = (
     "foreground. launch: start a command in a detached tmux session named by you (lowercase [a-z0-9_-]); "
     "returns at once — a quick task reports its result directly. status: DONE / FAILED (exit N) / KILLED / "
     "RUNNING / RUNNING (remote) / LOST, with host, runtime and the last 30 log lines. kill: stop the whole "
-    "process tree. list: recent tasks (15). peek: last N lines of ANY tmux session (including shells you "
+    "process tree (only tasks launched by this project). list: recent tasks (15). peek: last N lines of ANY tmux session (including shells you "
     "opened by hand). DONE/FAILED reflect only the command's exit code: in multi-step commands chain with "
     "&& or start with set -e. Put env vars inline in the command; for GPU jobs check nvidia-smi first, then "
     "CUDA_VISIBLE_DEVICES=N. To wait: a short wait_for(seconds=60, until_file=[<sentinels launch returned>]) "
@@ -75,13 +75,13 @@ NOTIFY_DESC = (
     "(at_seconds), scheduled prompts (at_seconds + on_fire_prompt — appended to pending_prompts.jsonl and "
     "consumed by the agent at the next conversation via the project rule), GPU-free alerts "
     "(until_command: \"nvidia-smi ... | awk ...\"). start returns the watcher id in seconds — the turn can "
-    "end right away. status lists all watchers; cancel stops one; outbox shows the recent push log. "
+    "end right away. status lists all watchers and, once fired, whether the ntfy push was delivered; cancel stops one; outbox shows the recent push log. "
     "at_seconds and at least one until_* are OR-able; a watch needs at least one of them. until_match "
     "requires until_file. Paths are absolute or ~ (the server knows no workspace). topic optionally "
     "overrides the default NTFY_URL for this watcher (topic name or full URL). project: which "
     "project's notify/ state to use — omit when the server is registered per-project (env pin); "
     "with one global instance, name it here (registered in ~/.roo/toolbox/projects.json). Push format (ntfy title "
-    "and body, wall, and outbox.log all identical per fire): title = 'zoo-toolbox <project> <id>: "
+    "and body, wall, and outbox.log carry the same fields per fire; outbox.log is one line per fire): title = 'zoo-toolbox <project> <id>: "
     "<condition>'; body = '<message>' + a meta line '[id=<id> project=<project> hit=<what matched> "
     "at=<local time>]'. Locate any push by grepping outbox.log (or the status list) for its id/project."
 )
@@ -104,7 +104,7 @@ def build_server() -> MCPServer:
 
     @server.tool(description=WAIT_FOR_DESC)
     def wait_for(seconds: int, until_file: list[str] | None = None,
-                 until_match: str | None = None, until_port: str | None = None,
+                 until_match: str | None = None, until_port: str | int | None = None,
                  until_command: str | None = None) -> str:
         """Block up to seconds (1..600) until any condition holds. Returns WHY it ended only."""
         return wait_for_mod.run(seconds, until_file=until_file, until_match=until_match,
@@ -124,7 +124,7 @@ def build_server() -> MCPServer:
 
 def main() -> None:
     paths.ensure_dirs()
-    notify_mod.manager()  # reconcile the registry up front (restart-safe)
+    notify_mod.reconcile_all()  # revive every project's watchers up front (restart-safe)
     try:
         build_server().run("stdio")
     finally:

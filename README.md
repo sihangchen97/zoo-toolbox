@@ -75,7 +75,7 @@ env 优先（`project=` 被忽略）。都没有则回退 `~/.roo/toolbox`（推
 > 备选：某工程想要"永远只操作自己"，可用**项目级** `.roo/mcp.json` 注册该工程
 > 专属实例并 `env.ZOO_TOOLBOX_HOME=<ws>/.roo/toolbox`（env 优先，忽略
 > `project=`）。两种模式可混用；全局实例与某工程的专属实例同时挂着时，
-> 后者对该工程的操作会写到同一状态目录，但 watcher 编号各自独立。
+> 两者共用同一状态目录和 watcher 编号（`watchers.json` 带文件锁，每条只推一次）。
 
 ## 开发
 
@@ -99,6 +99,8 @@ deps 只有 `mcp`（官方 SDK，含 MCPServer）+ `pydantic`，其余全 stdlib
 - `RUNNING_REMOTE`（外 host + 新日志 + 无 sentinel）阻止误重启并报出 host
 - kill = pane pid → `ps -s <pane>` 进程树 SIGTERM → 3s → SIGKILL →
   `kill-session -t =name` → `.killed`；存活 pid 如实上报
+- kill 只杀本工程 launch 的会话（比对会话启动命令里的 `.sh` 路径）；别的工程或手开的
+  同名会话会拒绝，`peek` 仍可读任意会话
 - 7 天 TTL：每次 launch 清理本 host 的已完结会话（外 host 的永远不动）
 - registry 一行一 launch（plain text 写，`$(...)`/引号/反斜杠原样保留，绝不二次展开）
 - `wall` 可能阻塞（多 stale 终端的机器）→ outbox 是"永远成功"层，**先写 outbox**
@@ -120,9 +122,12 @@ body (ntfy 正文 / wall 后半 / outbox 的 message 列):
 ```
 
 `project` = `ZOO_TOOLBOX_HOME` 所在 workspace 的目录名（多项目分流不串）；
-`id` = `notify status` 列表里的 watcher 号；定位 = `grep 'id=n3' <ws>/.roo/toolbox/notify/outbox.log`。
+`id` = `notify status` 列表里的 watcher 号；定位 = `grep 'id=n3 ' <ws>/.roo/toolbox/notify/outbox.log`
+（outbox 每条 fire 一行，message 里的换行压成空格）。ntfy 是否送达看 `notify status` 的
+`ntfy=ok` / `ntfy=FAILED: 原因`。
 `watchers.json` 是真相源：`at_seconds` 存绝对 fire 时间，server 重启时
-`manager()` reconcile —— 已到期立即补发，已过期（`expires_after`）只标记
+`reconcile_all()` 恢复**所有已注册工程**的 watcher（共享盘上别的 host 启动的
+`until_port`/`until_command` 不在本机判断，status 里标 `host=`）—— 已到期立即补发，已过期（`expires_after`）只标记
 `expired` 不 fire。`on_fire_prompt` 在 env `ZOO_URI_SCHEME` 配了就试
 `xdg-open <scheme>://prompt?text=...`（未来注入钩子），成功则不落
 `pending_prompts.jsonl`；否则 append `{ts, prompt, consumed:false}`，由

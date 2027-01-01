@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import os
 import re
+import signal
 import socket
 import subprocess
 import time
@@ -27,6 +28,7 @@ PORT_EVERY = 2.0    # port probe interval (s)
 READ_MAX = 4 * 1024 * 1024   # look-back ceiling per file
 OVERLAP = 4 * 1024           # re-scanned tail: matches can span chunk boundaries
 LINE_MAX = 200               # a matched line, truncated for the reply
+COMMAND_MAX = 60.0           # ceiling for one until_command run (s)
 
 
 class ConditionError(ValueError):
@@ -58,7 +60,7 @@ class ConditionSet:
     def parse(
         until_file: list[str] | None,
         until_match: str | None,
-        until_port: str | None,
+        until_port: str | int | None,
         until_command: str | None,
         seconds: int | None = None,
     ) -> "ConditionSet":
@@ -96,7 +98,8 @@ class ConditionSet:
                 raise ConditionError(f"until_match is not a valid regex: {e}") from e
 
         port = None
-        if until_port:
+        if until_port is not None and until_port != "":
+            until_port = str(until_port)  # agents often pass a bare 8000
             parts = until_port.split(":")
             if len(parts) > 2:
                 raise ConditionError(
@@ -144,7 +147,8 @@ class ConditionSet:
         return lines
 
     # ── one check pass (OR semantics) ─────────────────────────────────
-    def check(self) -> Hit | None:
+    def check(self, budget: float = COMMAND_MAX) -> Hit | None:
+        """budget: how long until_command may run in this pass (s)."""
         for f in self.files:
             st = _stat(f)
             if st is None:
@@ -171,18 +175,20 @@ class ConditionSet:
             chunk = _read_range(f, start, size - start)
             if chunk is None:
                 continue
-            text = (rec["tail"] + chunk).decode("utf-8", "replace")
+            # the tail only continues into this chunk if no bytes were skipped
+            data = (rec["tail"] if start == rec["offset"] else b"") + chunk
+            text = data.decode("utf-8", "replace")
             m = self.pattern.search(text)
             if m:
                 return Hit("match", f'{f}: "{_line_at(text, m.start())}"')
             rec["offset"] = start + len(chunk)
-            rec["tail"] = chunk[-OVERLAP:]
+            rec["tail"] = data[-OVERLAP:]  # of data, not chunk: a match can span many small reads
             rec["mtime"] = mtime
         if self.port and time.monotonic() - self._last_port_check >= self.port_every:
             self._last_port_check = time.monotonic()
             if _probe_port(self.port[0], self.port[1]):
                 return Hit("port", f"{self.port[0]}:{self.port[1]}")
-        if self.command is not None and command_ok(self.command):
+        if self.command is not None and command_ok(self.command, min(budget, COMMAND_MAX)):
             return Hit("command", self.command[:200])
         return None
 
@@ -239,10 +245,22 @@ def _probe_port(host: str, port: int) -> bool:
         sock.close()
 
 
-def command_ok(command: str) -> bool:
-    """Run a condition command; exit 0 = condition met. Never raises."""
+def command_ok(command: str, timeout: float = COMMAND_MAX) -> bool:
+    """Run a condition command; exit 0 = condition met. Never raises.
+
+    Own process group: a timeout must stop the whole pipeline, not only the
+    shell (each poll would otherwise leave another orphan behind)."""
     try:
-        r = subprocess.run(command, shell=True, capture_output=True, timeout=60)
-        return r.returncode == 0
+        p = subprocess.Popen(command, shell=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
     except Exception:
+        return False
+    try:
+        return p.wait(timeout=timeout) == 0
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        p.wait()
         return False

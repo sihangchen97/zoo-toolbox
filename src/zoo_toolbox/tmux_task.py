@@ -30,6 +30,9 @@ from . import paths
 
 HOST = os.uname().nodename
 SESSION_RE = re.compile(r"^[a-z0-9_-]{1,64}$")
+# peek reads any session and touches no file, so any name tmux itself allows
+# (it never keeps ':' in a name; here it would select another window)
+PEEK_RE = re.compile(r"^[^:\x00-\x1f]{1,256}$")
 REGISTRY_NAME = "tasks_registry.log"
 RETAIN = 7 * 86400        # auto-cleanup TTL for finished sessions (s)
 FRESH = 24 * 3600         # "recently active" window for remote detection (s)
@@ -39,6 +42,8 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
 TAIL_BYTES = 64 * 1024
 TAIL_MAX_CHARS = 8000
 LIST_LIMIT = 15
+NOT_OURS = ("a tmux session with this name is live, but this project did not launch it "
+            "(another project's task, or opened by hand).")
 
 
 def base_dir() -> Path:
@@ -107,10 +112,29 @@ def session_running(session: str) -> bool:
     return False
 
 
-def inspect(session: str, live: set[str] | None = None) -> Info:
-    info = Info()
-    info.host = _read(session, ".host")
-    info.started_at = _mtime(session, ".sh") or None
+def launched_here(session: str) -> bool:
+    """Is the live tmux session the one THIS project launched?
+
+    tmux names are host-wide but state is per project: the same name can be
+    another project's task or a shell opened by hand. The session's start
+    command names the wrapper it runs, so compare that to our own .sh."""
+    raw = _sh(["tmux", "display-message", "-p", "-t", f"={session}:", "#{pane_start_command}"]).stdout.strip()
+    try:
+        words = shlex.split(raw)
+        if len(words) == 1:  # tmux prints the command as one quoted string
+            words = shlex.split(words[0])
+    except ValueError:
+        return False
+    if not words:
+        return False
+    ours = session_file(session, ".sh")
+    try:
+        return os.path.samefile(words[-1], ours)
+    except OSError:
+        return words[-1] == str(ours)
+
+
+def _sentinel(session: str, info: Info) -> bool:
     for ext in (".killed", ".done", ".failed"):
         t = _mtime(session, ext)
         if t:
@@ -121,9 +145,22 @@ def inspect(session: str, live: set[str] | None = None) -> Info:
                 except ValueError:
                     info.exit = 0
             info.ended_at = t
-            return info
+            return True
+    return False
+
+
+def inspect(session: str, live: set[str] | None = None) -> Info:
+    info = Info()
+    info.host = _read(session, ".host")
+    info.started_at = _mtime(session, ".sh") or None
+    if _sentinel(session, info):
+        return info
     if (live is not None and session in live) or (live is None and session_running(session)):
-        info.state = "RUNNING"
+        if launched_here(session):
+            info.state = "RUNNING"
+            return info
+    # It may have finished between the two checks above.
+    if _sentinel(session, info):
         return info
     # Foreign host + fresh log + no sentinel: probably still running there.
     if info.host and info.host != HOST and _mtime(session, ".log") and time.time() - _mtime(session, ".log") < FRESH:
@@ -253,6 +290,8 @@ def tail_file(file: Path, lines: int) -> str:
 
 def status_text(session: str) -> str:
     info = inspect(session)
+    if info.state == "NONE" and session_running(session):
+        return f"{session}: {NOT_OURS} Use action=peek to read it."
     if info.state == "NONE":
         return f"{session}: unknown (no files, no live session) — has it been launched?"
     end = info.ended_at or time.time()
@@ -304,6 +343,10 @@ def launch(session: str, command: str | None, cwd: str | None) -> str:
             f"Error: {session} is running on {info.host}. Stop it there, "
             f"or use another name (e.g. {session}_2)."
         )
+
+    # Before touching the previous run's files: new-session would fail anyway.
+    if session_running(session) and not launched_here(session):
+        return f"Error: {session}: {NOT_OURS} Use another name (e.g. {session}_2)."
 
     d = base_dir()
     auto_cleanup()
@@ -358,6 +401,9 @@ def launch(session: str, command: str | None, cwd: str | None) -> str:
 
 def kill_action(session: str) -> str:
     info = inspect(session)
+    if info.state in ("NONE", "LOST") and session_running(session):
+        return (f"Error: {session}: {NOT_OURS} Nothing was killed — stop it from the project that "
+                "launched it (project=), or ask the user.")
     if info.state in ("NONE", "LOST"):
         return f"{session}: not running (nothing to kill)."
     if info.state == "RUNNING_REMOTE":
@@ -479,6 +525,10 @@ def _run(action: str, session: str | None = None, command: str | None = None,
     try:
         if action not in ("launch", "status", "kill", "list", "peek"):
             return "Error: action must be one of launch | status | kill | list | peek"
+        if action == "peek":
+            if not (session and PEEK_RE.match(session)):
+                return "Error: session is required for peek (a tmux session name; ':' is not allowed)"
+            return peek(session, int(lines or 30))
         if action != "list" and not (session and SESSION_RE.match(session)):
             return (
                 f"Error: session is required for {action} and must match "
@@ -490,8 +540,6 @@ def _run(action: str, session: str | None = None, command: str | None = None,
             return status_text(session)
         if action == "kill":
             return kill_action(session)
-        if action == "peek":
-            return peek(session, int(lines or 30))
         return list_action()
     except Exception as e:  # every path returns a string; the server never dies
         return f"Error: {type(e).__name__}: {e}"

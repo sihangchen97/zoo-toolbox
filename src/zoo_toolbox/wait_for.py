@@ -20,7 +20,7 @@ def run(
     seconds: int,
     until_file: list[str] | None = None,
     until_match: str | None = None,
-    until_port: str | None = None,
+    until_port: str | int | None = None,
     until_command: str | None = None,
 ) -> str:
     """Block up to `seconds` (1..600) until ANY condition holds.
@@ -38,7 +38,9 @@ def run(
     deadline = t0 + seconds
     while True:
         try:
-            hit = cs.check()
+            # until_command may not outlive the wait (1s floor: the last pass
+            # still gets a usable slot)
+            hit = cs.check(budget=max(1.0, deadline - time.time()))
         except ConditionError as e:
             return f"Error: {e}"
         elapsed = int(time.time() - t0)
@@ -51,4 +53,4 @@ def run(
                 f"wait_for: elapsed {seconds}s (limit reached, no condition met){note}; "
                 "call wait_for again in small chunks to keep waiting"
             )
-        time.sleep(tick)
+        time.sleep(min(tick, max(0.0, deadline - time.time())))

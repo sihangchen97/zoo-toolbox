@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import json
 import threading
-from pathlib import Path
 
 from zoo_toolbox import notify, paths, tmux_task
 
@@ -18,20 +17,18 @@ def test_env_pin_wins(monkeypatch, home):
     assert r.startswith("watcher n1 — at +60s")
 
 
-def test_unknown_project_is_an_error(monkeypatch):
-    import tempfile
+def test_unknown_project_is_an_error(monkeypatch, tmp_path):
     monkeypatch.delenv("ZOO_TOOLBOX_HOME", raising=False)
     # point HOME at an empty dir: the registry (and fallback root) live under it
-    fake_home = Path(tempfile.mkdtemp())
+    fake_home = tmp_path
     monkeypatch.setenv("HOME", str(fake_home))
     r = notify.run("start", watch={"at_seconds": 60, "message": "m"}, project="ghost")
     assert r.startswith("Error: unknown project 'ghost'")
     assert str(paths.registry_path()) in r
 
 
-def test_registry_routes_state(monkeypatch):
-    import tempfile
-    fake_home = Path(tempfile.mkdtemp())
+def test_registry_routes_state(monkeypatch, tmp_path):
+    fake_home = tmp_path
     ws1 = fake_home / "ws1"
     ws2 = fake_home / "ws2"
     for ws in (ws1, ws2):
@@ -55,12 +52,11 @@ def test_registry_routes_state(monkeypatch):
     notify.reset_for_tests()
 
 
-def test_fire_labeled_with_its_own_project(monkeypatch):
+def test_fire_labeled_with_its_own_project(monkeypatch, tmp_path):
     """Regression: a fire happens in the WORKER thread, after the start() call's
     context has ended — the push must still carry the project that started it,
     not the registry default (which a cross-project fire would otherwise show)."""
-    import tempfile
-    fake_home = Path(tempfile.mkdtemp())
+    fake_home = tmp_path
     ws1 = fake_home / "alpha"
     ws2 = fake_home / "beta"
     for ws in (ws1, ws2):
@@ -129,3 +125,26 @@ def test_concurrent_starts_get_distinct_ids(home):
     assert {w["id"] for w in ws} == set(ids)
     for w in ws:
         notify.run("cancel", id=w["id"])
+
+
+def test_restart_revives_every_project(monkeypatch, tmp_path, poll_until):
+    """Regression: server start used to revive only the default project."""
+    reg = tmp_path / ".roo" / "toolbox" / "projects.json"
+    reg.parent.mkdir(parents=True)
+    reg.write_text(json.dumps({"default": "a", "projects": {
+        n: str(tmp_path / n) for n in ("a", "b", "unused")}}))
+    monkeypatch.delenv("ZOO_TOOLBOX_HOME", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    notify.reset_for_tests()
+    notify.run("start", watch={"at_seconds": 1, "message": "b is due"}, project="b")
+    notify.reset_for_tests()
+    notify.reconcile_all()
+    log = tmp_path / "b" / ".roo" / "toolbox" / "notify" / "outbox.log"
+    poll_until(lambda: log.exists() and "b is due" in log.read_text())
+    assert not (tmp_path / "unused").exists()  # a start must not create dirs in idle projects
+
+
+def test_fallback_root_label(monkeypatch, tmp_path):
+    monkeypatch.delenv("ZOO_TOOLBOX_HOME", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert paths.project_name() == "no-workspace"

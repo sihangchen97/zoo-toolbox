@@ -159,22 +159,50 @@ def test_big_log_tail(home, poll_until):
 
 
 # 10. invalid session names rejected (charset [a-z0-9_-]: no traversal, no
-# pattern matching, no uppercase). With the directory-isolated design a
-# validly-named foreign session CAN be killed/peeked by design — the state
-# file is still written only under this project's toolbox dir.
-def test_session_validation(home, poll_until):
+# pattern matching, no uppercase); peek touches no file and takes any name.
+def test_session_validation(home):
     assert call(home, action="status", session="a/../x").startswith("Error")
     assert call(home, action="kill", session="../../evil").startswith("Error")
-    assert call(home, action="peek", session="UPPER").startswith("Error")
     assert call(home, action="status", session="has.dot").startswith("Error")
-    sh(["tmux", "new-session", "-d", "-s", "foreign_xyz", "sleep 120"])
+    assert call(home, action="peek", session="a:1").startswith("Error")
+    s = f"{unique()}_UPPER"
+    sh(["tmux", "new-session", "-d", "-s", s, "echo hello-upper; sleep 60"])
     try:
-        k = call(home, action="kill", session="foreign_xyz")
-        assert k.startswith("foreign_xyz: KILLED")
-        assert read(home, "foreign_xyz.killed") is not None
-        assert sh(["tmux", "has-session", "-t", "=foreign_xyz"]).returncode != 0
+        time.sleep(0.5)
+        assert "hello-upper" in call(home, action="peek", session=s)
     finally:
-        sh(["tmux", "kill-session", "-t", "=foreign_xyz"])
+        sh(["tmux", "kill-session", "-t", f"={s}"])
+
+
+# 11. tmux names are host-wide: a session this project did not launch is never
+# killed, reported as ours, or allowed to clobber a previous run's files
+def test_foreign_session_untouched(home, monkeypatch, tmp_path):
+    s = unique()
+    sh(["tmux", "new-session", "-d", "-s", s, "sleep 120"])
+    try:
+        k = call(home, action="kill", session=s)
+        assert k.startswith("Error") and "did not launch" in k
+        assert sh(["tmux", "has-session", "-t", f"={s}"]).returncode == 0
+        assert not exists(home, f"{s}.killed")
+        assert "did not launch" in call(home, action="status", session=s)
+        (home / "tmux" / f"{s}.log").write_text("previous run\n")
+        (home / "tmux" / f"{s}.done").write_text("0\n")
+        assert "did not launch" in call(home, action="launch", session=s, command="echo no", cwd=str(home))
+        assert read(home, f"{s}.log") == "previous run" and read(home, f"{s}.done") == "0"
+    finally:
+        sh(["tmux", "kill-session", "-t", f"={s}"])
+
+
+def test_other_projects_task_not_killed(home, monkeypatch, tmp_path):
+    s = unique()
+    other = tmp_path / "other dir" / "toolbox"  # a space: the path is quoted in the start command
+    monkeypatch.setenv("ZOO_TOOLBOX_HOME", str(other))
+    assert call(home, action="launch", session=s, command="sleep 120", cwd="/tmp").startswith("Launched")
+    monkeypatch.setenv("ZOO_TOOLBOX_HOME", str(home))
+    assert call(home, action="kill", session=s).startswith("Error")
+    monkeypatch.setenv("ZOO_TOOLBOX_HOME", str(other))
+    assert ": RUNNING" in call(home, action="status", session=s)
+    assert call(home, action="kill", session=s).startswith(f"{s}: KILLED")
 
 
 # 12. kill _a does not touch _ab (= exact match)

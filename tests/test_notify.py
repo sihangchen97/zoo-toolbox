@@ -215,3 +215,120 @@ def test_uri_scheme_hook(monkeypatch, home, poll_until):
                                "on_fire_prompt": "via uri", "poll_seconds": 1})
     threading.Timer(0.8, lambda: f.write_text("1")).start()
     poll_until(lambda: (home / "notify" / "outbox.log").exists(), timeout=10)
+
+
+def _ntfy_server(captured, status=200):
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", 0))
+            captured.append((self.headers.get("Title"), self.rfile.read(n).decode()))
+            self.send_response(status)
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, f"http://127.0.0.1:{srv.server_address[1]}/t"
+
+
+def test_non_ascii_title_is_delivered(home, poll_until):
+    from email.header import decode_header, make_header
+    captured = []
+    srv, url = _ntfy_server(captured)
+    f = home / "训练完成.txt"
+    f.write_text("1")
+    notify.run("start", watch={"until_file": [str(f)], "message": "好了", "topic": url})
+    poll_until(lambda: "ntfy=ok" in notify.run("status"))
+    srv.shutdown()
+    title, body = captured[0]
+    assert "训练完成.txt" in str(make_header(decode_header(title)))
+    assert body.startswith("好了\n")
+
+
+def test_failed_push_is_visible(home, poll_until):
+    srv, url = _ntfy_server([], status=500)
+    notify.run("start", watch={"at_seconds": 1, "message": "m", "topic": url})
+    poll_until(lambda: "ntfy=FAILED: HTTPError" in notify.run("status"))
+    srv.shutdown()
+
+
+def test_restart_keeps_history_and_ids(home, poll_until):
+    notify.run("start", watch={"at_seconds": 1, "message": "first"})
+    poll_until(lambda: "fired" in notify.run("status"))
+    notify.reset_for_tests()  # = a server restart
+    assert notify.run("start", watch={"at_seconds": 600, "message": "second"}).startswith("watcher n2")
+    assert [(w["id"], w["message"]) for w in _watchers(home)] == [("n1", "first"), ("n2", "second")]
+
+
+def test_finished_records_are_capped(home, monkeypatch):
+    monkeypatch.setattr(notify, "KEEP_FINISHED", 2)
+    for i in range(4):
+        notify.run("start", watch={"at_seconds": 600, "message": str(i)})
+    for i in (2, 3, 4):
+        notify.run("cancel", id=f"n{i}")
+    assert [w["id"] for w in _watchers(home)] == ["n1", "n3", "n4"]  # pending n1 always stays
+
+
+def test_two_servers_share_one_root(home, poll_until):
+    m1, m2 = notify.WatcherManager(home), notify.WatcherManager(home)
+    assert m1.start({"at_seconds": 600, "message": "a"}).startswith("watcher n1")
+    assert m2.start({"at_seconds": 600, "message": "b"}).startswith("watcher n2")
+    assert [w["message"] for w in _watchers(home)] == ["a", "b"]
+    # cancelling through the other server stops the owner's worker too
+    m1.start({"until_file": [str(home / "x")], "message": "c", "poll_seconds": 1})
+    assert m2.cancel("n3") == "n3: cancelled"
+    poll_until(lambda: not m1._watchers["n3"].thread.is_alive())
+    m1.close(), m2.close()
+
+
+def test_revived_twice_fires_once(home):
+    m0 = notify.WatcherManager(home)
+    m0.start({"at_seconds": 1, "message": "only once"})
+    m0.close()
+    ms = [notify.WatcherManager(home) for _ in range(3)]
+    for m in ms:
+        m.reconcile()
+    time.sleep(2.5)
+    for m in ms:
+        m.close()
+    assert _outbox(home).count("only once") == 1
+
+
+def test_corrupt_registry_is_not_overwritten(home):
+    p = home / "notify" / "watchers.json"
+    p.write_text("[{broken")
+    assert notify.run("start", watch={"at_seconds": 600, "message": "m"}).startswith("Error")
+    assert p.read_text() == "[{broken"
+
+
+def test_outbox_one_line_per_fire(home, poll_until):
+    notify.run("start", watch={"at_seconds": 1, "message": "line one\nline two"})
+    poll_until(lambda: "line two" in _outbox(home))
+    out = notify.run("outbox", n=1)
+    assert "line one line two [id=n1 " in out and "\n" not in out
+
+
+def test_wrong_types_get_clear_errors(home):
+    assert notify.run("start", watch={"at_seconds": 1, "message": 5}) == "Error: watch.message must be a string"
+    assert notify.run("start", watch={"until_port": 8000, "message": "m"}).startswith("watcher n1 — port 8000")
+
+
+def test_other_hosts_conditions_not_evaluated_here(home, monkeypatch):
+    """Shared disk: a port/command of host A must not be judged on host B."""
+    monkeypatch.setattr(notify, "HOST", "host-a")
+    m = notify.WatcherManager(home)
+    m.start({"until_command": "false", "message": "gpu free on a", "poll_seconds": 1})
+    m.start({"at_seconds": 1, "message": "plain reminder"})
+    m.close()
+    p = home / "notify" / "watchers.json"
+    p.write_text(p.read_text().replace('"false"', '"true"'))  # would hold on host-b
+    monkeypatch.setattr(notify, "HOST", "host-b")
+    b = notify.WatcherManager(home)
+    b.reconcile()
+    time.sleep(2.5)
+    assert "gpu free on a" not in _outbox(home)
+    assert "plain reminder" in _outbox(home)
+    assert b.status().startswith("n1  pending host=host-a")
+    b.close()

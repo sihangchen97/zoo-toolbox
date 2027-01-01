@@ -221,3 +221,38 @@ def test_until_command(home):
     # failing command alone, bounded: returns elapsed
     r3 = wait_for.run(seconds=2, until_command=f"test -f {home / 'never-xyz'}")
     assert r3.startswith("wait_for: elapsed 2s")
+
+
+def test_slow_command_respects_limit(home):
+    import time
+    from zoo_toolbox import wait_for
+    t0 = time.time()
+    out = wait_for.run(2, until_command="sleep 20; true")
+    assert out.startswith("wait_for: elapsed")
+    assert time.time() - t0 < 4
+
+
+def test_command_timeout_kills_the_pipeline(home):
+    import subprocess
+    from zoo_toolbox import conditions
+    assert not conditions.command_ok("sleep 77.123 | cat", timeout=0.5)
+    assert subprocess.run(["pgrep", "-f", "^sleep 77.123"], capture_output=True).returncode != 0
+
+
+def test_match_across_many_small_reads(home):
+    from zoo_toolbox.conditions import ConditionSet
+    f = home / "slow.log"
+    f.write_text("")
+    cs = ConditionSet.parse([str(f)], "READY", None, None)
+    for part in ("RE", "A"):
+        with open(f, "a") as fh:
+            fh.write(part)
+        assert cs.check() is None
+    with open(f, "a") as fh:
+        fh.write("DY\n")
+    assert cs.check().kind == "match"
+
+
+def test_integer_port(home):
+    from zoo_toolbox.conditions import ConditionSet
+    assert ConditionSet.parse(None, None, 8000, None).port == ("127.0.0.1", 8000)

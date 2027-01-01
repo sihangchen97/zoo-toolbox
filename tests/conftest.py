@@ -24,6 +24,8 @@ def home(tmp_path, monkeypatch):
     monkeypatch.delenv("ZOO_URI_SCHEME", raising=False)
     from zoo_toolbox import notify
 
+    # the real wall would broadcast to every terminal on this machine
+    monkeypatch.setattr(notify, "_wall_push", lambda message: True)
     notify.reset_for_tests()
     yield h
     notify.reset_for_tests()
