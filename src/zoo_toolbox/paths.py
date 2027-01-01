@@ -97,19 +97,27 @@ def workspace_default() -> Path:
     return h
 
 
-def project_name() -> str:
-    """Which project this state root belongs to — used in every push title
+def project_name_for(root: Path) -> str:
+    """Which project a given state root belongs to — used in every push title
     and outbox line so notifications are identifiable.
 
     <ws>/.roo/toolbox -> the workspace's basename; <dir>/toolbox (tests)
     -> <dir>; the bare fallback root -> a marker, not a meaningless "~".
+
+    Takes the root explicitly so a background worker (which has no request
+    context) can label a push with the project it actually belongs to — not
+    whatever a concurrent/preceding request left in the ContextVar.
     """
-    h = home()
-    if h.name == "toolbox":
-        return (h.parent.name if h.parent.name != ".roo" else h.parent.parent.name) or "no-workspace"
-    if h == _fallback_root():
+    if root.name == "toolbox":
+        return (root.parent.name if root.parent.name != ".roo" else root.parent.parent.name) or "no-workspace"
+    if root == _fallback_root():
         return "no-workspace"
-    return h.name or "no-workspace"
+    return root.name or "no-workspace"
+
+
+def project_name() -> str:
+    """The project of the CURRENT call's state root (see project_name_for)."""
+    return project_name_for(home())
 
 
 def known_projects() -> dict[str, str]:

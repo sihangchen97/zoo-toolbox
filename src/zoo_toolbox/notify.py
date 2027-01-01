@@ -129,7 +129,7 @@ def _outbox_push(w: dict, summary: str, message: str, home: Path) -> None:
     # grep-able — the push body's meta line maps 1:1 to this:
     #   time | project | id | condition | message
     with open(_outbox_file(home), "a") as fh:
-        fh.write(f"{_now_str()} | {paths.project_name()} | {w['id']} | {summary} | {message}\n")
+        fh.write(f"{_now_str()} | {paths.project_name_for(home)} | {w['id']} | {summary} | {message}\n")
 
 
 def _summary(w: dict) -> str:
@@ -180,7 +180,11 @@ def _push(w: dict, hit_detail: str | None, home: Path) -> None:
     `id`+`project` in the body map 1:1 onto outbox.log lines and the
     `notify status` list — find any push by grepping either.
     """
-    project = paths.project_name()
+    # label from the root, not the request ContextVar: _push runs in the
+    # worker thread, whose context is empty — and a worker must report the
+    # project the watcher belongs to, even if another project's call is
+    # in flight on another thread.
+    project = paths.project_name_for(home)
     summary = _summary(w)
     title = f"zoo-toolbox {project} {w['id']}: {summary}"
     body = w.get("message") or ""
@@ -361,7 +365,7 @@ class WatcherManager:
             if rec.get("id") not in seen:
                 items.append(_Watcher(rec, None))
         if not items:
-            return f"no watchers ({paths.project_name()})"
+            return f"no watchers ({paths.project_name_for(self.home)})"
         out = []
         for w in sorted(items, key=lambda w: _seq_of(w.rec["id"])):
             r = w.rec
