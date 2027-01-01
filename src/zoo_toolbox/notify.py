@@ -16,7 +16,7 @@ as wait_for). On fire, one uniform, locatable record (see _push):
 Delivery order: outbox.log (the always-succeeds audit record, written FIRST —
 wall can stall on a box with many stale terminals) -> ntfy -> wall. on_fire_prompt
 additionally appends {id, ts, prompt, consumed:false} to the project's
-notify/pending_prompts.jsonl; the project rule (.roo/rules/toolbox-resume.md)
+notify/pending_prompts.jsonl; the global rule (rules/toolbox-resume.md)
 makes the agent read them at the start of a conversation (action=prompts) and
 mark each one when finished (action=done). If env ZOO_URI_SCHEME is set
 (a future `zoo://prompt?text=...`), xdg-open is tried first and the pending file
@@ -80,9 +80,7 @@ def _flat(s: str, n: int = 300) -> str:
 
 
 def _dir(home: Path) -> Path:
-    d = home / "notify"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
+    return paths.ensure_dir(home, "notify")
 
 
 def _watchers_file(home: Path) -> Path:

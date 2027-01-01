@@ -1,7 +1,6 @@
 """The zoo-toolbox MCP server: 3 tools, stdio.
 
-Registered per project in <workspace>/.roo/mcp.json (this repo's own copy works
-unchanged in any project):
+Registered once in Zoo's global mcp_settings.json; Zoo expands the workspace:
 
     "zoo-toolbox": {
       "command": "uvx",
@@ -53,8 +52,8 @@ TMUX_TASK_DESC = (
     "When you do wait: small chunks of a few minutes, never one wait covering the whole estimated duration, "
     "never a shell sleep or repeated status calls. Stop tasks only via action=kill, never pkill/kill by "
     "name. Completed sessions are auto-cleaned after 7 days (this host only). cwd is absolute or ~ "
-    "(default: this project's root). project: omit when the server is registered per-project (env pin); "
-    "required when it runs as one global instance (names come from ~/.roo/toolbox/projects.json)."
+    "(default: this project's root). project: omit it, unless an error "
+    "says it is required (a server not pinned by ZOO_TOOLBOX_HOME; names come from ~/.roo/toolbox/projects.json)."
 )
 
 WAIT_FOR_DESC = (
@@ -84,8 +83,8 @@ NOTIFY_DESC = (
     "at_seconds and at least one until_* are OR-able; a watch needs at least one of them. until_match "
     "requires until_file. Paths are absolute or ~ (the server knows no workspace). topic optionally "
     "overrides the default NTFY_URL for this watcher (topic name or full URL). project: "
-    "omit when the server is registered per-project (env pin); required when it runs as one global "
-    "instance (names come from ~/.roo/toolbox/projects.json). Push format (ntfy title "
+    "omit it, unless an error says it is required (a server not pinned by ZOO_TOOLBOX_HOME; names come "
+    "from ~/.roo/toolbox/projects.json). Push format (ntfy title "
     "and body, wall, and outbox.log carry the same fields per fire; outbox.log is one line per fire): title = 'zoo-toolbox <project> <id>: "
     "<condition>'; body = '<message>' + a meta line '[id=<id> project=<project> hit=<what matched> "
     "at=<local time>]'. Locate any push by grepping outbox.log (or the status list) for its id/project."
@@ -102,8 +101,8 @@ def build_server() -> MCPServer:
         """action: launch | status | kill | list | peek.
 
         session is required for all but list. lines: how many lines peek returns (default 30).
-        note: for launch, why this runs and what to do next. project: only for a global
-        instance (a server without ZOO_TOOLBOX_HOME), where it is required."""
+        note: for launch, why this runs and what to do next. project: only for a
+        server without ZOO_TOOLBOX_HOME, where it is required."""
         return tmux_task_mod.run(action, session=session, command=command, cwd=cwd,
                                  lines=lines, project=project, note=note)
 
@@ -121,8 +120,7 @@ def build_server() -> MCPServer:
         """action: start (needs watch) | status | cancel (needs id) | outbox (n = lines) |
         prompts | done (needs id).
 
-        project: only for a global instance (a server without ZOO_TOOLBOX_HOME), where
-        it is required."""
+        project: only for a server without ZOO_TOOLBOX_HOME, where it is required."""
         return notify_mod.run(action, watch=watch, id=id, n=n, project=project)
 
     return server

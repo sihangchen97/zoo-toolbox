@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import json
 import threading
-from pathlib import Path
 
 from zoo_toolbox import notify, paths, tmux_task
 
@@ -152,10 +151,10 @@ def test_restart_revives_every_project(monkeypatch, tmp_path, poll_until):
     assert "does not exist" in notify.run("status", project="gone")
 
 
-def test_shipped_config_and_rule():
-    """The two files other projects copy."""
-    root = Path(__file__).parent.parent
-    cfg = json.loads((root / ".roo" / "mcp.json").read_text())["mcpServers"]["zoo-toolbox"]
-    assert cfg["env"]["ZOO_TOOLBOX_HOME"] == "${workspaceFolder}/.roo/toolbox"
-    assert cfg["timeout"] > 600
-    assert (root / ".roo" / "rules" / "toolbox-resume.md").exists()
+def test_state_ignores_itself_in_git(home):
+    """Projects need no .gitignore entry; an edited one is kept."""
+    notify.run("start", watch={"at_seconds": 600, "message": "m"})
+    assert (home / ".gitignore").read_text() == "*\n"
+    (home / ".gitignore").write_text("custom\n")
+    tmux_task.run("list")
+    assert (home / ".gitignore").read_text() == "custom\n"

@@ -49,9 +49,7 @@ NOT_OURS = ("a tmux session with this name is live, but this project did not lau
 
 
 def base_dir() -> Path:
-    d = paths.tmux_dir()
-    d.mkdir(parents=True, exist_ok=True)
-    return d
+    return paths.ensure_dir(paths.home(), "tmux")
 
 
 def session_file(session: str, ext: str) -> Path:

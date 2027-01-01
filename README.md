@@ -35,24 +35,38 @@ host 检测/`bash -n` 预检/registry 全部保留；`wait-for.ts` 的 4MB 回�
 每个项目的状态只写在自己的 `.roo/toolbox/` 里：没有默认项目，也没有共享的回退目录。
 推送标题/outbox 行带 `<项目名>` + `<watcher-id>`，多项目互不串、可 grep 对应。
 
-## 注册（每个项目一份，推荐）
+## 注册（全局一份，所有项目通用）
 
-把本仓的两个文件原样拷到目标项目即可（路径由 Zoo 展开 `${workspaceFolder}`）：
+**MCP**：加进 Zoo 的全局 `mcp_settings.json`。Zoo 会把 `${workspaceFolder}` 展开成当前窗口的
+项目，所以一份配置就够，状态仍写在各自项目里：
 
-- `.roo/mcp.json`：注册 server，状态钉在本项目
-- `.roo/rules/toolbox-resume.md`：让 agent 在新对话开始时接上之前的工作
+```jsonc
+"zoo-toolbox": {
+  "command": "uvx",
+  "args": ["--from", "git+https://github.com/sihangchen97/zoo-toolbox.git@main", "zoo-toolbox-mcp"],
+  "env": {
+    "ZOO_TOOLBOX_HOME": "${workspaceFolder}/.roo/toolbox",
+    "NTFY_URL": "${env:NTFY_URL}"
+  },
+  "timeout": 900,
+  "alwaysAllow": ["*"]
+}
+```
 
-再把 `.roo/toolbox/` 加进该项目的 `.gitignore`。
+**规则**：[`rules/toolbox-resume.md`](rules/toolbox-resume.md) 让 agent 在新对话开始时接上之前的
+工作。由 `~/.roo`（my_zoo 仓）以子模块引入，`scripts/sync_third_party.sh` 拷到 `~/.roo/rules/`。
+
+项目里不用放任何配置；`.roo/toolbox/` 首次使用时自建，并自带 `.gitignore`。
+多文件夹窗口只认第一个文件夹；没打开文件夹时 `tmux_task`（peek 除外）/`notify` 不可用。
 
 手机推送：在启动 VS Code server 的环境里设 `NTFY_URL=https://ntfy.sh/<topic>`（不写进
 仓库；topic 是公开的，用难猜的名字）。不设则只有 wall + outbox；`watch.topic` 可按条覆盖。
 `timeout: 900` = 600s 上限 + 余量。`alwaysAllow: ["*"]` 意味着 `tmux_task` /
 `until_command` 里的任意 shell 命令都不再询问。
 
-> 备选：全局单实例（`mcp_settings.json`，不设 `ZOO_TOOLBOX_HOME`）。工程登记在
+> 不支持展开变量的客户端：不设 `ZOO_TOOLBOX_HOME`，把工程登记在
 > `~/.roo/toolbox/projects.json`：`{"projects": {"<名字>": "/abs/path"}}`，每次调用
-> **必须**带 `project=`，漏写或未登记都直接报错。两种模式可混用（`watchers.json`
-> 带文件锁，每条只推一次）。
+> **必须**带 `project=`，漏写或未登记都直接报错。
 
 ## 查历史 / 接着干
 
@@ -120,7 +134,7 @@ body (ntfy 正文 / wall 后半 / outbox 的 message 列):
 `expired` 不 fire。`on_fire_prompt` 在 env `ZOO_URI_SCHEME` 配了就试
 `xdg-open <scheme>://prompt?text=...`（未来注入钩子），成功则不落
 `pending_prompts.jsonl`；否则 append `{id, ts, prompt, consumed:false}`，由
-项目里的 `.roo/rules/toolbox-resume.md` 引导 agent 在对话开始时用 `notify(prompts)` 取出、
+全局规则 `rules/toolbox-resume.md` 引导 agent 在对话开始时用 `notify(prompts)` 取出、
 做完用 `notify(done, id=…)` 标记。
 
 ## 典型配方

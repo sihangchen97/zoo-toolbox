@@ -4,10 +4,10 @@
 
 Two registration modes:
 
-1. **Per project** (recommended; <ws>/.roo/mcp.json with env
-   ZOO_TOOLBOX_HOME=${workspaceFolder}/.roo/toolbox): the env pin decides every
-   call; the `project` argument is ignored.
-2. **One global instance** (no env): every call must name its project; the
+1. **Pinned** (recommended; one entry in Zoo's global mcp_settings.json with env
+   ZOO_TOOLBOX_HOME=${workspaceFolder}/.roo/toolbox, which Zoo expands per
+   window): the pin decides every call; the `project` argument is ignored.
+2. **Unpinned** (no env, for clients that expand nothing): every call must name its project; the
    mapping lives in ~/.roo/toolbox/projects.json:
 
        {"projects": {"zoo-toolbox": "/vol/juneleung-solar/dev/zoo-toolbox"}}
@@ -80,8 +80,15 @@ def all_roots() -> list[Path]:
     return [pin] if pin else list(dict.fromkeys(_root_of(ws) for ws in known_projects().values()))
 
 
-def tmux_dir() -> Path:
-    return home() / "tmux"
+def ensure_dir(root: Path, name: str) -> Path:
+    """<root>/<name>, created on first use. The root ignores itself in git, so
+    no project has to list it in its own .gitignore."""
+    d = root / name
+    d.mkdir(parents=True, exist_ok=True)
+    ignore = root / ".gitignore"
+    if not ignore.exists():
+        ignore.write_text("*\n")
+    return d
 
 
 def workspace_default() -> Path:
