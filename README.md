@@ -6,7 +6,7 @@ Zoo Code 的按项目后台工具箱（MCP server，stdio）。3 个工具：
 |---|---|---|
 | `tmux_task` | 后台长命令：launch / status / kill / list / **peek**（读任意 tmux 会话） | 否（秒回） |
 | `wait_for` | 有界等待：until_file / until_match / until_port / **until_command**（OR 语义） | 是（≤600s） |
-| `notify` | 后台 watcher → ntfy 手机推送 / wall / outbox（含 remind `at_seconds`、schedule_prompt `on_fire_prompt`） | 否（秒回） |
+| `notify` | 后台 watcher → outbox（留痕，先写）/ ntfy 手机推送 / wall（含 remind `at_seconds`、schedule_prompt `on_fire_prompt`） | 否（秒回） |
 
 设计铁律（写进每个工具 description）：要么秒回，要么硬超时 ≤600s；长等待交给
 `notify`；**`wait_for` 的返回 = 继续信号**（读完结果同一轮继续）；等待分段、
@@ -28,7 +28,7 @@ host 检测/`bash -n` 预检/registry 全部保留；`wait-for.ts` 的 4MB 回�
 │   └── tasks_registry.log                   # 只记 launch
 └── notify/
     ├── watchers.json                        # 落盘注册表（重启 reconcile）
-    ├── outbox.log                           # 推送留痕（先于 wall/ntfy 写，永远成功）
+    ├── outbox.log                           # 推送留痕（三级里最先写，永远成功）
     └── pending_prompts.jsonl                # on_fire_prompt 产物，notify(prompts/done) 读写
 ```
 

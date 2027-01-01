@@ -40,7 +40,8 @@ TMUX_TASK_DESC = (
     "Use this INSTEAD of execute_command for any command expected to run >15s (training, preprocessing, "
     "builds, batch eval, downloads); interactive/TUI commands and one-shot commands under 15s stay in the "
     "foreground. launch: start a command in a detached tmux session named by you (lowercase [a-z0-9_-]); "
-    "returns at once — a quick task reports its result directly. status: DONE / FAILED (exit N) / KILLED / "
+    "returns at once — if the task already finished within ~5s of launch, its final state is reported "
+    "directly; otherwise a waiting protocol with its sentinel files is returned. status: DONE / FAILED (exit N) / KILLED / "
     "RUNNING / RUNNING (remote) / LOST, with host, runtime and the last 30 log lines. kill: stop the whole "
     "process tree (only tasks launched by this project). list: the 15 most recent tasks with times, cwd, command and note — "
     "use it to see what earlier conversations ran. note: at launch, one line saying why this runs and what to do "
@@ -73,8 +74,9 @@ WAIT_FOR_DESC = (
 )
 
 NOTIFY_DESC = (
-    "Background event/time watcher -> push to the phone (ntfy), then wall, then outbox.log (always "
-    "succeeds). Use it for everything longer than one wait_for chunk: job-finished alerts, reminders "
+    "Background event/time watcher. Every fire is written to outbox.log FIRST (always succeeds, "
+    "grep-able), then pushed to the phone (ntfy), then wall. Use it for everything longer than one "
+    "wait_for chunk: job-finished alerts, reminders "
     "(at_seconds), scheduled prompts (at_seconds + on_fire_prompt — saved in the project and picked up by "
     "the agent in the next conversation), GPU-free alerts "
     "(until_command: \"nvidia-smi ... | awk ...\"). start returns the watcher id in seconds — the turn can "
