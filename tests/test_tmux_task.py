@@ -382,3 +382,26 @@ def test_registry_local_time(home):
     offset = sh(["date", "+%z"]).stdout.strip()
     assert ts.startswith(local)
     assert ts.endswith(" " + offset)
+
+
+# 26. a later conversation can see what ran, where, why and when
+def test_list_and_status_tell_the_story(home):
+    s = unique()
+    call(home, action="launch", session=s, command="echo one\necho two", cwd=str(home),
+         note="baseline 基线; next: compare with r41")
+    offset = sh(["date", "+%z"]).stdout.strip()
+    line = next(l for l in call(home, action="list").splitlines() if s in l)
+    for part in (f"cwd={home}", "cmd=echo one echo two", "note=baseline 基线; next: compare with r41", offset, "ended=2"):
+        assert part in line
+    st = call(home, action="status", session=s)
+    assert "note: baseline 基线" in st and f"cwd: {home}" in st
+    # relaunch without a note: the old one must not stick
+    call(home, action="launch", session=s, command="echo three", cwd=str(home))
+    assert "baseline" not in call(home, action="list")
+
+
+def test_list_task_from_before_meta(home):
+    s = unique()
+    (home / "tmux" / f"{s}.log").write_text("old\n")
+    (home / "tmux" / f"{s}.done").write_text("0\n")
+    assert f"DONE | {s} |" in call(home, action="list")

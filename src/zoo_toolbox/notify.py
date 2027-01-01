@@ -15,9 +15,10 @@ as wait_for). On fire, one uniform, locatable record (see _push):
 
 Delivery order: outbox.log (the always-succeeds audit record, written FIRST —
 wall can stall on a box with many stale terminals) -> ntfy -> wall. on_fire_prompt
-additionally appends {ts, prompt, consumed:false} to the project's
-notify/pending_prompts.jsonl; a my_zoo rule (rules/pending-prompts.md) makes the
-agent consume them at the start of a conversation. If env ZOO_URI_SCHEME is set
+additionally appends {id, ts, prompt, consumed:false} to the project's
+notify/pending_prompts.jsonl; the project rule (.roo/rules/toolbox-resume.md)
+makes the agent read them at the start of a conversation (action=prompts) and
+mark each one when finished (action=done). If env ZOO_URI_SCHEME is set
 (a future `zoo://prompt?text=...`), xdg-open is tried first and the pending file
 is skipped on success.
 
@@ -57,6 +58,7 @@ from .conditions import ConditionError, ConditionSet
 HOST = os.uname().nodename
 DEFAULT_POLL = 5
 DEFAULT_OUTBOX = 10
+DEFAULT_FINISHED = 20  # finished watchers shown by status
 KEEP_FINISHED = 200   # finished records kept in watchers.json (the log is outbox.log)
 
 
@@ -64,8 +66,17 @@ def _now() -> float:
     return time.time()
 
 
+def _time_str(ts: float) -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S %z", time.localtime(ts))
+
+
 def _now_str() -> str:
-    return time.strftime("%Y-%m-%d %H:%M:%S %z", time.localtime())
+    return _time_str(_now())
+
+
+def _flat(s: str, n: int = 300) -> str:
+    s = " ".join(s.split())
+    return s if len(s) <= n else s[: n - 1] + "…"
 
 
 def _dir(home: Path) -> Path:
@@ -110,12 +121,15 @@ def _load_watchers(home: Path) -> list[dict]:
         return []
 
 
-def _save_watchers(items: list[dict], home: Path) -> None:
+def _write_atomic(p: Path, text: str) -> None:
     # unique tmp: a crashed run's leftover must not collide on os.replace
-    p = _watchers_file(home)
     tmp = p.with_name(f".{p.name}.tmp-{threading.get_ident()}-{uuid.uuid4().hex[:8]}")
-    tmp.write_text(json.dumps(items, ensure_ascii=False, indent=1))
+    tmp.write_text(text)
     os.replace(tmp, p)
+
+
+def _save_watchers(items: list[dict], home: Path) -> None:
+    _write_atomic(_watchers_file(home), json.dumps(items, ensure_ascii=False, indent=1))
 
 
 # Threads first, then processes: on NFS flock is emulated with per-process
@@ -124,10 +138,16 @@ _REG_LOCK = threading.Lock()
 
 
 @contextmanager
-def _registry(home: Path):
-    """Locked read-modify-write: yields the records, saves them on exit."""
+def _locked(home: Path):
     with _REG_LOCK, open(_dir(home) / ".watchers.lock", "a") as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
+        yield
+
+
+@contextmanager
+def _registry(home: Path):
+    """Locked read-modify-write: yields the records, saves them on exit."""
+    with _locked(home):
         items = _read_watchers(home)
         yield items
         items.sort(key=lambda r: _seq_of(r.get("id")))
@@ -143,7 +163,10 @@ def _find(items: list[dict], wid: str) -> dict | None:
 # ── push tiers ───────────────────────────────────────────────────────────────
 
 def _ntfy_target(watch: dict) -> str | None:
-    t = watch.get("topic") or os.environ.get("NTFY_URL") or None
+    env = os.environ.get("NTFY_URL") or ""
+    if env.startswith("${"):  # Zoo leaves ${env:NTFY_URL} as is when it is not set
+        env = ""
+    t = watch.get("topic") or env
     if not t:
         return None
     t = t.strip()
@@ -219,11 +242,59 @@ def _uri_scheme_push(prompt: str) -> bool:
         return False
 
 
-def _fire_pending_prompt(prompt: str, home: Path) -> None:
+def _fire_pending_prompt(wid: str, prompt: str, home: Path) -> None:
     if _uri_scheme_push(prompt):
         return  # injected directly; no pending file needed (the rule may go away)
-    with open(_pending_file(home), "a") as fh:
-        fh.write(json.dumps({"ts": _now(), "prompt": prompt, "consumed": False}, ensure_ascii=False) + "\n")
+    with _locked(home), open(_pending_file(home), "a") as fh:  # done rewrites this file
+        fh.write(json.dumps({"id": wid, "ts": _now(), "prompt": prompt, "consumed": False},
+                            ensure_ascii=False) + "\n")
+
+
+def _prompt_lines(home: Path) -> list[tuple[str, dict | None, str]]:
+    """(id, entry, raw line) per line; entry None = not a prompt record. An
+    entry without an id (added by hand) is addressed by its line number."""
+    try:
+        lines = _pending_file(home).read_text().splitlines()
+    except FileNotFoundError:
+        return []
+    out = []
+    for i, raw in enumerate(lines, 1):
+        try:
+            e = json.loads(raw)
+        except ValueError:
+            e = None
+        if not isinstance(e, dict) or not e.get("prompt"):
+            e = None
+        out.append((str((e or {}).get("id") or f"p{i}"), e, raw))
+    return out
+
+
+def _prompts(home: Path) -> str:
+    todo = [(wid, e) for wid, e, _ in _prompt_lines(home) if e and not e.get("consumed")]
+    if not todo:
+        return "no pending prompts"
+    out = []
+    for wid, e in todo:
+        ts = e.get("ts")
+        when = f" (due {_time_str(ts)})" if isinstance(ts, (int, float)) else ""
+        out.append(f"{wid}{when}: {e['prompt']}")
+    out.append("After finishing one: notify(action=done, id=<its id>).")
+    return "\n".join(out)
+
+
+def _prompt_done(wid: str, home: Path) -> str:
+    with _locked(home):
+        lines = _prompt_lines(home)
+        hits = [e for i, e, _ in lines if e and i == wid]
+        if not hits:
+            return f"Error: no prompt with id {wid}"
+        if all(e.get("consumed") for e in hits):
+            return f"{wid}: already done"
+        for e in hits:
+            e.update(consumed=True, consumed_at=_now())
+        _write_atomic(_pending_file(home), "".join(
+            (json.dumps(e, ensure_ascii=False) if e and i == wid else raw) + "\n" for i, e, raw in lines))
+    return f"{wid}: done"
 
 
 def _push(w: dict, hit_detail: str | None, home: Path) -> str | None:
@@ -263,7 +334,7 @@ def _push(w: dict, hit_detail: str | None, home: Path) -> str | None:
         ntfy = f"FAILED: {err}" if err else "ok"
     _wall_push(f"{title} :: {full}")
     if w.get("on_fire_prompt"):
-        _fire_pending_prompt(w["on_fire_prompt"], home)
+        _fire_pending_prompt(w["id"], w["on_fire_prompt"], home)
     return ntfy
 
 
@@ -451,16 +522,28 @@ class WatcherManager:
             bits.append("(on fire: push + pending prompt for the next conversation)")
         return " ".join(bits)
 
-    def status(self) -> str:
+    def status(self, n: int = DEFAULT_FINISHED) -> str:
+        """All pending watchers + the newest n finished ones."""
         items = _read_watchers(self.home)
         if not items:
             return f"no watchers ({paths.project_name_for(self.home)})"
-        out = []
-        for r in sorted(items, key=lambda r: _seq_of(r.get("id"))):
-            fired = f" fired={time.strftime('%F %T', time.localtime(r['fired_at']))}" if r.get("fired_at") else ""
+        items.sort(key=lambda r: _seq_of(r.get("id")))
+        finished = [r for r in items if r.get("state") != "pending"]
+        hidden = {id(r) for r in finished[:-max(1, int(n))]}
+        out = [f"({len(hidden)} older finished not shown; n=<count> shows more)"] if hidden else []
+        for r in items:
+            if id(r) in hidden:
+                continue
+            # fired_at is the end time of any finished record, also cancelled/expired
+            when = f" {r.get('state')}_at={_time_str(r['fired_at'])}" if r.get("fired_at") else ""
+            if r.get("state") == "pending":
+                when = f" since={_time_str(r['created'])}" if r.get("created") else ""
+                when += f" due={_time_str(r['fire_at'])}" if r.get("fire_at") else ""
             ntfy = f" ntfy={r['ntfy']}" if r.get("ntfy") else ""
             host = f" host={r['host']}" if r.get("host") not in (None, HOST) else ""
-            out.append(f"{r.get('id')}  {r.get('state')}{fired}{ntfy}{host}  {_summary(r)}  message={r.get('message') or '-'}")
+            prompt = f"  on_fire_prompt={_flat(r['on_fire_prompt'])}" if r.get("on_fire_prompt") else ""
+            out.append(f"{r.get('id')}  {r.get('state')}{when}{ntfy}{host}  {_summary(r)}"
+                       f"  message={_flat(r.get('message') or '-')}{prompt}")
         return "\n".join(out)
 
     def cancel(self, wid: str) -> str:
@@ -618,13 +701,19 @@ def run(action: str, watch: dict | None = None, id: str | None = None,
                     return "Error: action=start needs the watch object"
                 return m.start(watch)
             if action == "status":
-                return m.status()
+                return m.status(int(n or DEFAULT_FINISHED))
+            if action == "prompts":
+                return _prompts(m.home)
+            if action == "done":
+                if not id:
+                    return "Error: action=done needs the prompt id (see action=prompts)"
+                return _prompt_done(id, m.home)
             if action == "cancel":
                 if not id:
                     return "Error: action=cancel needs the watcher id"
                 return m.cancel(id)
             if action == "outbox":
                 return m.outbox(int(n or DEFAULT_OUTBOX))
-            return "Error: action must be one of start | status | cancel | outbox"
+            return "Error: action must be one of start | status | cancel | outbox | prompts | done"
     except Exception as e:  # every path returns a string; the server never dies
         return f"Error: {type(e).__name__}: {e}"

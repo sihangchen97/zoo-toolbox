@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "zoo-toolbox": {
+      "command": "uvx",
+      "args": ["--from", "git+https://github.com/sihangchen97/zoo-toolbox.git@main", "zoo-toolbox-mcp"],
+      "env": {
+        "ZOO_TOOLBOX_HOME": "${workspaceFolder}/.roo/toolbox",
+        "NTFY_URL": "${env:NTFY_URL}"
+      },
+      "timeout": 900,
+      "alwaysAllow": ["*"]
+    }
+  }
+}

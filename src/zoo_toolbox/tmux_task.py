@@ -1,6 +1,7 @@
 """tmux_task: run long commands in detached tmux sessions (port of tools/tmux-task.ts).
 
 Per session under <home>/tmux/: .cmd (verbatim command), .sh (wrapper),
+.meta (JSON: cwd + the launcher's note, so a later conversation can resume),
 .log / .log.prev, .host (owner), and one sentinel: .done / .failed (exit code
 inside) / .killed. Sentinels are the truth; tasks_registry.log only records
 launches (one line each) and survives the 7-day cleanup.
@@ -17,13 +18,14 @@ Known pitfalls preserved as code (see the .ts source + tools/README.md):
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
 import signal
 import subprocess
 import time
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 
 from . import paths
@@ -36,7 +38,7 @@ PEEK_RE = re.compile(r"^[^:\x00-\x1f]{1,256}$")
 REGISTRY_NAME = "tasks_registry.log"
 RETAIN = 7 * 86400        # auto-cleanup TTL for finished sessions (s)
 FRESH = 24 * 3600         # "recently active" window for remote detection (s)
-EXTS = (".log", ".log.prev", ".sh", ".cmd", ".host", ".done", ".failed", ".killed")
+EXTS = (".log", ".log.prev", ".sh", ".cmd", ".meta", ".host", ".done", ".failed", ".killed")
 SENTINEL_STATE = {".killed": "KILLED", ".done": "DONE", ".failed": "FAILED"}
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
 TAIL_BYTES = 64 * 1024
@@ -78,13 +80,31 @@ def _mtime(session: str, ext: str) -> float:
         return 0.0
 
 
+def _time_str(ts: float) -> str:
+    """Local time with the offset valid for that date."""
+    return datetime.fromtimestamp(ts).astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
+
+
 def _now_str() -> str:
-    d = datetime.now().astimezone()
-    return d.strftime("%Y-%m-%d %H:%M:%S %z")
+    return _time_str(time.time())
 
 
 def _one_line(s: str) -> str:
     return re.sub(r"[\r\n]+", " ", s)
+
+
+def _clip(s: str, n: int) -> str:
+    s = " ".join(s.split())
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def _meta(session: str) -> dict:
+    """{cwd, note}; {} for a task launched before .meta existed."""
+    try:
+        d = json.loads(_read(session, ".meta") or "{}")
+        return d if isinstance(d, dict) else {}
+    except ValueError:
+        return {}
 
 
 def _shq(s: str) -> str:
@@ -234,12 +254,13 @@ def auto_cleanup() -> None:
         pass
 
 
-def write_wrapper(session: str, command: str, cwd: str) -> Path:
+def write_wrapper(session: str, command: str, cwd: str, note: str = "") -> Path:
     d = base_dir()
     cmd_file = d / f"{session}.cmd"
     sh_file = d / f"{session}.sh"
     # Verbatim in its own file: a trailing '#' or 'exit' can't break the wrapper.
     cmd_file.write_text(command + "\n")
+    (d / f"{session}.meta").write_text(json.dumps({"cwd": cwd, "note": note}, ensure_ascii=False) + "\n")
     # Owner is written before new-session, so even a failed launch has one.
     (d / f"{session}.host").write_text(HOST + "\n")
     log_file = d / f"{session}.log"
@@ -298,10 +319,18 @@ def status_text(session: str) -> str:
     runtime = _fmt_dur(end - info.started_at) if info.started_at else "?"
     host_tag = f" [host={info.host}]" if info.host else ""
     header = f"{session}: {_state_label(info)}{host_tag} [runtime={runtime}]"
+    meta = _meta(session)
+    about = [f"{k}: {v}" for k, v in (
+        ("note", meta.get("note")), ("cwd", meta.get("cwd")),
+        ("command", _clip(_read(session, ".cmd") or "", 500)),
+        ("launched", _time_str(info.started_at) if info.started_at else ""),
+        ("ended", _time_str(info.ended_at) if info.ended_at else ""),
+    ) if v]
+    header = "\n".join([header, *about])
     return f"{header}\n\n--- last 30 log lines ---\n{tail_file(session_file(session, '.log'), 30)}"
 
 
-def launch(session: str, command: str | None, cwd: str | None) -> str:
+def launch(session: str, command: str | None, cwd: str | None, note: str | None = None) -> str:
     if not command or not command.strip():
         return "Error: command is required for action=launch"
 
@@ -358,13 +387,13 @@ def launch(session: str, command: str | None, cwd: str | None) -> str:
             old_log.rename(d / f"{session}.log.prev")
         except OSError:
             pass
-    _remove_for(session, (".sh", ".cmd", ".host", ".done", ".failed", ".killed"))
+    _remove_for(session, (".sh", ".cmd", ".meta", ".host", ".done", ".failed", ".killed"))
 
-    sh_file = write_wrapper(session, command, c)
+    sh_file = write_wrapper(session, command, c, (note or "").strip())
 
     ns = _sh(["tmux", "new-session", "-d", "-s", session, "-c", c, f"bash {_shq(str(sh_file))}"], cwd="/tmp")
     if ns.returncode != 0:
-        _remove_for(session, (".sh", ".cmd", ".host"))  # no session started -> no orphan state files
+        _remove_for(session, (".sh", ".cmd", ".meta", ".host"))  # no session started -> no orphan state files
         return f"Error: tmux new-session failed (rc={ns.returncode}): {ns.stderr.strip() or 'check tmux'}"
     append_registry(session, c, command)
 
@@ -478,10 +507,19 @@ def list_action() -> str:
     out = []
     for s, _ in with_last[:LIST_LIMIT]:
         i = inspect(s, live)
-        started = datetime.fromtimestamp(i.started_at, timezone.utc).strftime("%Y-%m-%d %H:%M") if i.started_at else "-"
-        out.append(
-            f"{_state_label(i)} | {s} | host={i.host or '-'} | launched={started} | log={session_file(s, '.log')}"
-        )
+        meta = _meta(s)
+        out.append(" | ".join([
+            _state_label(i), s, f"host={i.host or '-'}",
+            f"launched={_time_str(i.started_at) if i.started_at else '-'}",
+            f"ended={_time_str(i.ended_at) if i.ended_at else '-'}",
+            f"cwd={meta.get('cwd') or '-'}",
+            f"cmd={_clip(_read(s, '.cmd') or '-', 120)}",
+            f"note={_clip(meta.get('note') or '-', 300)}",
+            f"log={session_file(s, '.log')}",
+        ]))
+    history = d / REGISTRY_NAME
+    if history.exists():
+        out.append(f"(every launch, including cleaned-up tasks: {history})")
     return "\n".join(out) if out else "no tasks recorded"
 
 
@@ -506,22 +544,23 @@ def peek(session: str, lines: int) -> str:
 
 def run(action: str, session: str | None = None, command: str | None = None,
         cwd: str | None = None, lines: int | None = None,
-        project: str | None = None) -> str:
+        project: str | None = None, note: str | None = None) -> str:
     """project: which project's tmux/ state dir to use (global-instance mode;
     the env ZOO_TOOLBOX_HOME pin always wins). tmux sessions themselves live
     in the shared host-wide namespace — only the state files are per-project."""
     try:
-        err = paths.check_project(project)
+        # peek reads any tmux session and no project state
+        err = None if action == "peek" else paths.check_project(project)
         if err:
             return f"Error: {err}"
         with paths.call_project(project):
-            return _run(action, session=session, command=command, cwd=cwd, lines=lines)
+            return _run(action, session=session, command=command, cwd=cwd, lines=lines, note=note)
     except Exception as e:  # every path returns a string; the server never dies
         return f"Error: {type(e).__name__}: {e}"
 
 
 def _run(action: str, session: str | None = None, command: str | None = None,
-         cwd: str | None = None, lines: int | None = None) -> str:
+         cwd: str | None = None, lines: int | None = None, note: str | None = None) -> str:
     try:
         if action not in ("launch", "status", "kill", "list", "peek"):
             return "Error: action must be one of launch | status | kill | list | peek"
@@ -535,7 +574,7 @@ def _run(action: str, session: str | None = None, command: str | None = None,
                 "[a-z0-9_-] (1..64 chars, no dots or uppercase)"
             )
         if action == "launch":
-            return launch(session, command, cwd)
+            return launch(session, command, cwd, note)
         if action == "status":
             return status_text(session)
         if action == "kill":

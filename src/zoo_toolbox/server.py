@@ -1,11 +1,12 @@
 """The zoo-toolbox MCP server: 3 tools, stdio.
 
-Registered per project in <workspace>/.roo/mcp.json:
+Registered per project in <workspace>/.roo/mcp.json (this repo's own copy works
+unchanged in any project):
 
     "zoo-toolbox": {
       "command": "uvx",
       "args": ["--from", "git+https://github.com/sihangchen97/zoo-toolbox.git@main", "zoo-toolbox-mcp"],
-      "env": {"ZOO_TOOLBOX_HOME": "/abs/path/to/<workspace>/.roo/toolbox", "NTFY_URL": "https://ntfy.sh/<topic>"},
+      "env": {"ZOO_TOOLBOX_HOME": "${workspaceFolder}/.roo/toolbox", "NTFY_URL": "${env:NTFY_URL}"},
       "timeout": 900,
       "alwaysAllow": ["*"]
     }
@@ -23,7 +24,6 @@ from mcp.server.mcpserver import MCPServer
 from . import notify as notify_mod
 from . import tmux_task as tmux_task_mod
 from . import wait_for as wait_for_mod
-from . import paths
 
 INSTRUCTIONS = (
     "Per-project background toolbox. tmux_task: background long commands (launch/status/kill/list/peek), "
@@ -31,7 +31,9 @@ INSTRUCTIONS = (
     "CONTINUE SIGNAL — read the result and carry on. notify: background watchers -> phone push (ntfy) / wall / "
     "outbox, seconds-level answer; use it for waits longer than 600s. "
     "Rule: either return in seconds, or block at most 600s; never one wait covering a whole estimated duration — "
-    "wait in small chunks, do other work between waits."
+    "wait in small chunks, do other work between waits. "
+    "RESUMING: everything is recorded in the project. To see what was done before and pick it up: tmux_task list, "
+    "notify status, notify prompts."
 )
 
 TMUX_TASK_DESC = (
@@ -40,7 +42,9 @@ TMUX_TASK_DESC = (
     "foreground. launch: start a command in a detached tmux session named by you (lowercase [a-z0-9_-]); "
     "returns at once — a quick task reports its result directly. status: DONE / FAILED (exit N) / KILLED / "
     "RUNNING / RUNNING (remote) / LOST, with host, runtime and the last 30 log lines. kill: stop the whole "
-    "process tree (only tasks launched by this project). list: recent tasks (15). peek: last N lines of ANY tmux session (including shells you "
+    "process tree (only tasks launched by this project). list: the 15 most recent tasks with times, cwd, command and note — "
+    "use it to see what earlier conversations ran. note: at launch, one line saying why this runs and what to do "
+    "with the result; a later conversation resumes from it. peek: last N lines of ANY tmux session (including shells you "
     "opened by hand). DONE/FAILED reflect only the command's exit code: in multi-step commands chain with "
     "&& or start with set -e. Put env vars inline in the command; for GPU jobs check nvidia-smi first, then "
     "CUDA_VISIBLE_DEVICES=N. To wait: a short wait_for(seconds=60, until_file=[<sentinels launch returned>]) "
@@ -49,9 +53,8 @@ TMUX_TASK_DESC = (
     "When you do wait: small chunks of a few minutes, never one wait covering the whole estimated duration, "
     "never a shell sleep or repeated status calls. Stop tasks only via action=kill, never pkill/kill by "
     "name. Completed sessions are auto-cleaned after 7 days (this host only). cwd is absolute or ~ "
-    "(default: this project's root). project: which project's state dir to use — omit when the server "
-    "is registered per-project (env pin); when running as one global instance, name it here (it must "
-    "be registered in ~/.roo/toolbox/projects.json) so each project's tasks stay separated."
+    "(default: this project's root). project: omit when the server is registered per-project (env pin); "
+    "required when it runs as one global instance (names come from ~/.roo/toolbox/projects.json)."
 )
 
 WAIT_FOR_DESC = (
@@ -72,15 +75,17 @@ WAIT_FOR_DESC = (
 NOTIFY_DESC = (
     "Background event/time watcher -> push to the phone (ntfy), then wall, then outbox.log (always "
     "succeeds). Use it for everything longer than one wait_for chunk: job-finished alerts, reminders "
-    "(at_seconds), scheduled prompts (at_seconds + on_fire_prompt — appended to pending_prompts.jsonl and "
-    "consumed by the agent at the next conversation via the project rule), GPU-free alerts "
+    "(at_seconds), scheduled prompts (at_seconds + on_fire_prompt — saved in the project and picked up by "
+    "the agent in the next conversation), GPU-free alerts "
     "(until_command: \"nvidia-smi ... | awk ...\"). start returns the watcher id in seconds — the turn can "
-    "end right away. status lists all watchers and, once fired, whether the ntfy push was delivered; cancel stops one; outbox shows the recent push log. "
+    "end right away. status lists pending watchers and the last 20 finished (n = more) and whether the ntfy push was delivered; "
+    "cancel stops one; outbox shows the recent push log; prompts lists saved prompts still to be done; done "
+    "marks one finished (id from prompts). "
     "at_seconds and at least one until_* are OR-able; a watch needs at least one of them. until_match "
     "requires until_file. Paths are absolute or ~ (the server knows no workspace). topic optionally "
-    "overrides the default NTFY_URL for this watcher (topic name or full URL). project: which "
-    "project's notify/ state to use — omit when the server is registered per-project (env pin); "
-    "with one global instance, name it here (registered in ~/.roo/toolbox/projects.json). Push format (ntfy title "
+    "overrides the default NTFY_URL for this watcher (topic name or full URL). project: "
+    "omit when the server is registered per-project (env pin); required when it runs as one global "
+    "instance (names come from ~/.roo/toolbox/projects.json). Push format (ntfy title "
     "and body, wall, and outbox.log carry the same fields per fire; outbox.log is one line per fire): title = 'zoo-toolbox <project> <id>: "
     "<condition>'; body = '<message>' + a meta line '[id=<id> project=<project> hit=<what matched> "
     "at=<local time>]'. Locate any push by grepping outbox.log (or the status list) for its id/project."
@@ -93,14 +98,14 @@ def build_server() -> MCPServer:
     @server.tool(description=TMUX_TASK_DESC)
     def tmux_task(action: str, session: str | None = None, command: str | None = None,
                   cwd: str | None = None, lines: int | None = None,
-                  project: str | None = None) -> str:
+                  project: str | None = None, note: str | None = None) -> str:
         """action: launch | status | kill | list | peek.
 
         session is required for all but list. lines: how many lines peek returns (default 30).
-        project: which project's state dir to use (omit = default; required to be registered
-        in ~/.roo/toolbox/projects.json when the server runs without ZOO_TOOLBOX_HOME)."""
+        note: for launch, why this runs and what to do next. project: only for a global
+        instance (a server without ZOO_TOOLBOX_HOME), where it is required."""
         return tmux_task_mod.run(action, session=session, command=command, cwd=cwd,
-                                 lines=lines, project=project)
+                                 lines=lines, project=project, note=note)
 
     @server.tool(description=WAIT_FOR_DESC)
     def wait_for(seconds: int, until_file: list[str] | None = None,
@@ -113,18 +118,18 @@ def build_server() -> MCPServer:
     @server.tool(description=NOTIFY_DESC)
     def notify(action: str, watch: dict | None = None, id: str | None = None,
                n: int | None = None, project: str | None = None) -> str:
-        """action: start (needs watch) | status | cancel (needs id) | outbox (n = lines).
+        """action: start (needs watch) | status | cancel (needs id) | outbox (n = lines) |
+        prompts | done (needs id).
 
-        project: which project's notify/ state to use (omit = default; see the tool
-        description and ~/.roo/toolbox/projects.json)."""
+        project: only for a global instance (a server without ZOO_TOOLBOX_HOME), where
+        it is required."""
         return notify_mod.run(action, watch=watch, id=id, n=n, project=project)
 
     return server
 
 
 def main() -> None:
-    paths.ensure_dirs()
-    notify_mod.reconcile_all()  # revive every project's watchers up front (restart-safe)
+    notify_mod.reconcile_all()  # revive pending watchers up front (restart-safe)
     try:
         build_server().run("stdio")
     finally:

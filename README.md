@@ -23,59 +23,48 @@ host 检测/`bash -n` 预检/registry 全部保留；`wait-for.ts` 的 4MB 回�
 ```
 <workspace>/.roo/toolbox/
 ├── tmux/
-│   ├── <session>.cmd / .sh / .log / .log.prev / .host
+│   ├── <session>.cmd / .sh / .meta / .log / .log.prev / .host
 │   ├── <session>.done / .failed / .killed   # sentinel，含 exit code
 │   └── tasks_registry.log                   # 只记 launch
 └── notify/
     ├── watchers.json                        # 落盘注册表（重启 reconcile）
     ├── outbox.log                           # 推送留痕（先于 wall/ntfy 写，永远成功）
-    └── pending_prompts.jsonl                # schedule_prompt 产物，rule 消费
+    └── pending_prompts.jsonl                # on_fire_prompt 产物，notify(prompts/done) 读写
 ```
 
-状态根由 **`~/.roo/toolbox/projects.json`** 按项目名路由（`tmux_task`/`notify`
-的 `project=` 参数，缺省用 `default`）；server env `ZOO_TOOLBOX_HOME` 钉死时
-env 优先（`project=` 被忽略）。都没有则回退 `~/.roo/toolbox`（推送标
-`no-workspace`）。推送标题/outbox 行带 `<项目名>` + `<watcher-id>`，多项目
-互不串、可 grep 对应。
+每个项目的状态只写在自己的 `.roo/toolbox/` 里：没有默认项目，也没有共享的回退目录。
+推送标题/outbox 行带 `<项目名>` + `<watcher-id>`，多项目互不串、可 grep 对应。
 
-## 注册（全局单实例，各调用按 project 选工程）
+## 注册（每个项目一份，推荐）
 
-全局 `mcp_settings.json` 一份，无 env（路径都在 registry 里）：
+把本仓的两个文件原样拷到目标项目即可（路径由 Zoo 展开 `${workspaceFolder}`）：
 
-```jsonc
-{
-  "mcpServers": {
-    "zoo-toolbox": {
-      "command": "uvx",
-      "args": ["--from", "git+https://github.com/sihangchen97/zoo-toolbox.git@main", "zoo-toolbox-mcp"],
-      "env": { "NTFY_URL": "https://ntfy.sh/<topic>" },  // 可选；watch.topic 可按条覆盖
-      "timeout": 900,
-      "alwaysAllow": ["*"]
-    }
-  }
-}
-```
+- `.roo/mcp.json`：注册 server，状态钉在本项目
+- `.roo/rules/toolbox-resume.md`：让 agent 在新对话开始时接上之前的工作
 
-**registry**（`~/.roo/toolbox/projects.json`，新增工程加一行）：
+再把 `.roo/toolbox/` 加进该项目的 `.gitignore`。
 
-```jsonc
-{
-  "default": "my_zoo",
-  "projects": {
-    "my_zoo": "/abs/path/to/my_zoo",
-    "zoo-toolbox": "/vol/juneleung-solar/dev/zoo-toolbox"
-  }
-}
-```
+手机推送：在启动 VS Code server 的环境里设 `NTFY_URL=https://ntfy.sh/<topic>`（不写进
+仓库；topic 是公开的，用难猜的名字）。不设则只有 wall + outbox；`watch.topic` 可按条覆盖。
+`timeout: 900` = 600s 上限 + 余量。`alwaysAllow: ["*"]` 意味着 `tmux_task` /
+`until_command` 里的任意 shell 命令都不再询问。
 
-调用时 `tmux_task(..., project="zoo-toolbox")` / `notify(..., project="zoo-toolbox")`；
-未注册的名字直接报错（不静默落到 fallback，防状态写错地方）。
-`timeout: 900` = 600s 上限 + 余量。
+> 备选：全局单实例（`mcp_settings.json`，不设 `ZOO_TOOLBOX_HOME`）。工程登记在
+> `~/.roo/toolbox/projects.json`：`{"projects": {"<名字>": "/abs/path"}}`，每次调用
+> **必须**带 `project=`，漏写或未登记都直接报错。两种模式可混用（`watchers.json`
+> 带文件锁，每条只推一次）。
 
-> 备选：某工程想要"永远只操作自己"，可用**项目级** `.roo/mcp.json` 注册该工程
-> 专属实例并 `env.ZOO_TOOLBOX_HOME=<ws>/.roo/toolbox`（env 优先，忽略
-> `project=`）。两种模式可混用；全局实例与某工程的专属实例同时挂着时，
-> 两者共用同一状态目录和 watcher 编号（`watchers.json` 带文件锁，每条只推一次）。
+## 查历史 / 接着干
+
+| 调用 | 看到什么 |
+|---|---|
+| `tmux_task(list)` | 最近 15 个任务：状态、起止时间、cwd、命令、`note` |
+| `tmux_task(status, session=…)` | 单个任务的详情 + 最后 30 行日志 |
+| `notify(status)` | 所有等待中的 watcher + 最近 20 条已结束的（`n=` 看更多，最多留 200） |
+| `notify(prompts)` / `notify(done, id=…)` | 到点但还没做的 prompt / 标记完成 |
+| `notify(outbox)` | 推送记录 |
+
+`wait_for` 不留记录（最多阻塞 10 分钟）。已清理任务的 launch 记录在 `tasks_registry.log`。
 
 ## 开发
 
@@ -126,18 +115,20 @@ body (ntfy 正文 / wall 后半 / outbox 的 message 列):
 （outbox 每条 fire 一行，message 里的换行压成空格）。ntfy 是否送达看 `notify status` 的
 `ntfy=ok` / `ntfy=FAILED: 原因`。
 `watchers.json` 是真相源：`at_seconds` 存绝对 fire 时间，server 重启时
-`reconcile_all()` 恢复**所有已注册工程**的 watcher（共享盘上别的 host 启动的
+`reconcile_all()` 恢复本 server 负责的所有工程的 watcher（共享盘上别的 host 启动的
 `until_port`/`until_command` 不在本机判断，status 里标 `host=`）—— 已到期立即补发，已过期（`expires_after`）只标记
 `expired` 不 fire。`on_fire_prompt` 在 env `ZOO_URI_SCHEME` 配了就试
 `xdg-open <scheme>://prompt?text=...`（未来注入钩子），成功则不落
-`pending_prompts.jsonl`；否则 append `{ts, prompt, consumed:false}`，由
-`my_zoo` 仓 `rules/pending-prompts.md` 引导 agent 在对话开始时消费。
+`pending_prompts.jsonl`；否则 append `{id, ts, prompt, consumed:false}`，由
+项目里的 `.roo/rules/toolbox-resume.md` 引导 agent 在对话开始时用 `notify(prompts)` 取出、
+做完用 `notify(done, id=…)` 标记。
 
 ## 典型配方
 
 ```
 # 启动 + 阻塞检查（几分钟出结果的任务）
-tmux_task(launch, session="train-r42", command="python train.py", cwd="/abs/proj")
+tmux_task(launch, session="train-r42", command="python train.py", cwd="/abs/proj",
+          note="lr=3e-4 基线；跑完和 r41 比 val loss")
 wait_for(600, until_file=["<ws>/.roo/toolbox/tmux/train-r42.done", "<ws>/.roo/toolbox/tmux/train-r42.failed"])
 tmux_task(status, session="train-r42")
 

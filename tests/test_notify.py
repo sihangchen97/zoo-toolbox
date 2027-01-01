@@ -65,7 +65,8 @@ def test_on_fire_prompt_pending(home, poll_until):
                                "on_fire_prompt": "check the job"})
     poll_until(lambda: (home / "notify" / "pending_prompts.jsonl").exists(), timeout=10)
     entry = json.loads((home / "notify" / "pending_prompts.jsonl").read_text().splitlines()[-1])
-    assert entry == {"ts": entry["ts"], "prompt": "check the job", "consumed": False}
+    assert entry == {"id": "n1", "ts": entry["ts"], "prompt": "check the job", "consumed": False}
+    assert "on_fire_prompt=check the job" in notify.run("status")
 
 
 def test_ntfy_push_home(monkeypatch, home, poll_until):
@@ -330,5 +331,38 @@ def test_other_hosts_conditions_not_evaluated_here(home, monkeypatch):
     time.sleep(2.5)
     assert "gpu free on a" not in _outbox(home)
     assert "plain reminder" in _outbox(home)
-    assert b.status().startswith("n1  pending host=host-a")
+    assert b.status().startswith("n1  pending since=") and " host=host-a  " in b.status()
     b.close()
+
+
+def test_prompts_listed_and_done(home, poll_until):
+    assert notify.run("prompts") == "no pending prompts"
+    notify.run("start", watch={"at_seconds": 1, "message": "m", "on_fire_prompt": "compare r42\nwith r41"})
+    p = home / "notify" / "pending_prompts.jsonl"
+    poll_until(lambda: p.exists() and p.read_text())
+    with open(p, "a") as fh:  # added by hand: no id; and a broken line must survive
+        fh.write('{"prompt": "by hand", "consumed": false}\n{broken\n')
+    out = notify.run("prompts")
+    assert out.startswith("n1 (due ") and "compare r42\nwith r41" in out and "p2: by hand" in out
+    assert notify.run("done", id="n1") == "n1: done"
+    assert notify.run("done", id="n1") == "n1: already done"
+    assert "compare r42" not in notify.run("prompts") and "by hand" in notify.run("prompts")
+    assert notify.run("done", id="p2") == "p2: done"
+    assert notify.run("prompts") == "no pending prompts"
+    assert p.read_text().endswith("{broken\n")
+    assert notify.run("done", id="n9").startswith("Error") and notify.run("done").startswith("Error")
+
+
+def test_status_hides_old_finished(home):
+    for i in range(4):
+        notify.run("start", watch={"at_seconds": 600, "message": str(i)})
+    for i in (2, 3, 4):
+        notify.run("cancel", id=f"n{i}")
+    st = notify.run("status", n=1).splitlines()
+    assert st[0].startswith("(2 older finished") and [l.split()[0] for l in st[1:]] == ["n1", "n4"]
+
+
+def test_unexpanded_ntfy_url_is_unset(monkeypatch, home):
+    monkeypatch.setenv("NTFY_URL", "${env:NTFY_URL}")
+    assert notify._ntfy_target({}) is None
+    assert notify._ntfy_target({"topic": "t"}) == "https://ntfy.sh/t"

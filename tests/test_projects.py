@@ -1,10 +1,12 @@
 """Global single-instance mode: no ZOO_TOOLBOX_HOME, project chosen per call
-via ~/.roo/toolbox/projects.json. The env pin always wins over project=.
+via ~/.roo/toolbox/projects.json. The env pin always wins over project=, and
+without a pin a call that names no project is an error (no default, no fallback).
 """
 from __future__ import annotations
 
 import json
 import threading
+from pathlib import Path
 
 from zoo_toolbox import notify, paths, tmux_task
 
@@ -35,20 +37,25 @@ def test_registry_routes_state(monkeypatch, tmp_path):
         (ws / ".roo").mkdir(parents=True)
     reg = fake_home / ".roo" / "toolbox" / "projects.json"
     reg.parent.mkdir(parents=True)
-    reg.write_text(json.dumps({"default": "ws1",
+    reg.write_text(json.dumps({"default": "ws1",  # an old file: "default" is ignored
                                "projects": {"ws1": str(ws1), "ws2": str(ws2)}}))
     monkeypatch.delenv("ZOO_TOOLBOX_HOME", raising=False)
     monkeypatch.setenv("HOME", str(fake_home))
     notify.reset_for_tests()
 
-    # default project (omitted) -> ws1; explicit project= -> ws2
-    assert notify.run("start", watch={"at_seconds": 600, "message": "a"}).startswith("watcher n1 — at +600s")
+    for r in (notify.run("start", watch={"at_seconds": 600, "message": "lost?"}), notify.run("status"),
+              tmux_task.run("list"), tmux_task.run("launch", session="x", command="true")):
+        assert r.startswith("Error: project= is required (registered: ws1, ws2)")
+    assert [p.name for p in reg.parent.iterdir()] == ["projects.json"]  # nothing written outside a project
+    assert tmux_task.run("peek", session="no_such_session_zt").startswith("Error: session no_such")  # needs none
+    assert notify.run("start", watch={"at_seconds": 600, "message": "a"}, project="ws1").startswith("watcher n1 — at +600s")
     assert notify.run("start", watch={"at_seconds": 600, "message": "b"}, project="ws2").startswith("watcher n1 — at +600s")
     assert (ws1 / ".roo" / "toolbox" / "notify" / "watchers.json").exists()
     assert (ws2 / ".roo" / "toolbox" / "notify" / "watchers.json").exists()
     # status sees only its own project's watcher
-    assert notify.run("status") == "n1  pending  at +600s  message=a"
-    assert notify.run("status", project="ws2") == "n1  pending  at +600s  message=b"
+    for p, msg in (("ws1", "a"), ("ws2", "b")):
+        st = notify.run("status", project=p)
+        assert st.startswith("n1  pending since=") and st.endswith(f"  at +600s  message={msg}") and " due=" in st
     notify.reset_for_tests()
 
 
@@ -63,15 +70,14 @@ def test_fire_labeled_with_its_own_project(monkeypatch, tmp_path):
         (ws / ".roo").mkdir(parents=True)
     reg = fake_home / ".roo" / "toolbox" / "projects.json"
     reg.parent.mkdir(parents=True)
-    reg.write_text(json.dumps({"default": "alpha",
-                               "projects": {"alpha": str(ws1), "beta": str(ws2)}}))
+    reg.write_text(json.dumps({"projects": {"alpha": str(ws1), "beta": str(ws2)}}))
     monkeypatch.delenv("ZOO_TOOLBOX_HOME", raising=False)
     monkeypatch.setenv("HOME", str(fake_home))
     notify.reset_for_tests()
 
     f = ws2 / "go.txt"
-    # watcher n1 in alpha (the DEFAULT project), watcher n1 in beta
-    assert notify.run("start", watch={"at_seconds": 1, "message": "alpha fires"}) == "watcher n1 — at +1s"
+    # watcher n1 in alpha, watcher n1 in beta
+    assert notify.run("start", watch={"at_seconds": 1, "message": "alpha fires"}, project="alpha") == "watcher n1 — at +1s"
     assert notify.run("start", watch={"until_file": [str(f)], "message": "beta fires",
                                       "poll_seconds": 1}, project="beta").startswith("watcher n1")
     # beta fires first (file), alpha second (time) — from worker threads
@@ -128,11 +134,12 @@ def test_concurrent_starts_get_distinct_ids(home):
 
 
 def test_restart_revives_every_project(monkeypatch, tmp_path, poll_until):
-    """Regression: server start used to revive only the default project."""
+    """Regression: server start used to revive only one project."""
     reg = tmp_path / ".roo" / "toolbox" / "projects.json"
     reg.parent.mkdir(parents=True)
-    reg.write_text(json.dumps({"default": "a", "projects": {
-        n: str(tmp_path / n) for n in ("a", "b", "unused")}}))
+    reg.write_text(json.dumps({"projects": {
+        n: str(tmp_path / n) for n in ("a", "b", "gone")}}))
+    (tmp_path / "b").mkdir()
     monkeypatch.delenv("ZOO_TOOLBOX_HOME", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
     notify.reset_for_tests()
@@ -141,10 +148,14 @@ def test_restart_revives_every_project(monkeypatch, tmp_path, poll_until):
     notify.reconcile_all()
     log = tmp_path / "b" / ".roo" / "toolbox" / "notify" / "outbox.log"
     poll_until(lambda: log.exists() and "b is due" in log.read_text())
-    assert not (tmp_path / "unused").exists()  # a start must not create dirs in idle projects
+    assert not (tmp_path / "gone").exists()  # never recreate a workspace that is gone
+    assert "does not exist" in notify.run("status", project="gone")
 
 
-def test_fallback_root_label(monkeypatch, tmp_path):
-    monkeypatch.delenv("ZOO_TOOLBOX_HOME", raising=False)
-    monkeypatch.setenv("HOME", str(tmp_path))
-    assert paths.project_name() == "no-workspace"
+def test_shipped_config_and_rule():
+    """The two files other projects copy."""
+    root = Path(__file__).parent.parent
+    cfg = json.loads((root / ".roo" / "mcp.json").read_text())["mcpServers"]["zoo-toolbox"]
+    assert cfg["env"]["ZOO_TOOLBOX_HOME"] == "${workspaceFolder}/.roo/toolbox"
+    assert cfg["timeout"] > 600
+    assert (root / ".roo" / "rules" / "toolbox-resume.md").exists()
