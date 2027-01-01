@@ -33,11 +33,11 @@ def test_tool_schemas(home):
 
     t, w, n = asyncio.run(go())
     assert t["required"] == ["action"]
-    assert set(t["properties"]) == {"action", "session", "command", "cwd", "lines"}
+    assert set(t["properties"]) == {"action", "session", "command", "cwd", "lines", "project"}
     assert w["required"] == ["seconds"]
     assert set(w["properties"]) == {"seconds", "until_file", "until_match", "until_port", "until_command"}
     assert n["required"] == ["action"]
-    assert set(n["properties"]) == {"action", "watch", "id", "n"}
+    assert set(n["properties"]) == {"action", "watch", "id", "n", "project"}
 
 
 def test_call_roundtrip(home):

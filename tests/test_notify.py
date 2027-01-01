@@ -94,8 +94,9 @@ def test_ntfy_push_home(monkeypatch, home, poll_until):
     srv.shutdown()
     path, title, body = captured[0]
     assert path == "/defaulttopic"
-    assert "n1" in title
-    assert body.startswith("push me\n[hit: ")
+    assert "n1" in title and "toolbox" in title  # 'zoo-toolbox <project> n1: ...'
+    assert body.startswith("push me\n[id=n1 project=")  # uniform meta line
+    assert "hit=" in body and " at=" in body
 
 
 def test_topic_override(monkeypatch, home, poll_until):

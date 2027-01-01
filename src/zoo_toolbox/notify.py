@@ -1,30 +1,32 @@
-"""notify: background event/time watchers -> phone push (absorbs remind + schedule_prompt).
+"""notify: background event/time watchers -> push (absorbs remind + schedule_prompt).
 
-Why background: this machine is headless (no DISPLAY; wall only reaches logged-in
-terminals) and MCP is one-way, so "the condition held / the time came up" must go
-to a REAL push channel, and the watcher must not occupy a conversation turn.
+Why background: this machine is headless (no DISPLAY; wall only reaches
+logged-in terminals) and MCP is one-way, so "the condition held / the time
+came up" must go to a REAL push channel, and the watcher must not occupy a
+conversation turn.
 
 One watcher = an at_seconds time trigger and/or the shared condition set
-(until_file/until_match/until_port/until_command, OR semantics — same engine as
-wait_for). On fire: three-tier degraded push
+(until_file/until_match/until_port/until_command, OR semantics — same engine
+as wait_for). On fire, one uniform, locatable record (see _push):
 
-  1. ntfy — target = watch.topic ?? env NTFY_URL (topic name or full URL); skipped if neither
-  2. wall — local terminals; skipped when it fails
-  3. outbox.log — append `time | id | condition | message`; ALWAYS succeeds
+    title: zoo-toolbox <project> <id>: <condition>
+    body:  <message>
+           [id=<id> project=<project> hit=<what matched> at=<local time>]
 
-on_fire_prompt additionally appends {ts, prompt, consumed:false} to
+Delivery order: outbox.log (the always-succeeds audit record, written FIRST —
+wall can stall on a box with many stale terminals) -> ntfy -> wall. on_fire_prompt
+additionally appends {ts, prompt, consumed:false} to the project's
 notify/pending_prompts.jsonl; a my_zoo rule (rules/pending-prompts.md) makes the
 agent consume them at the start of a conversation. If env ZOO_URI_SCHEME is set
 (a future `zoo://prompt?text=...`), xdg-open is tried first and the pending file
 is skipped on success.
 
-The registry (notify/watchers.json) is the source of truth: `at_seconds` is
-stored as an ABSOLUTE fire time, so a server restart reconciles instead of
-resetting — an already-due watcher fires on startup, an expired one is marked.
-
-shortcut: one worker thread per watcher (a small pool), but a slow until_command
-(subprocess, capped at 60s) can delay its own watcher's next poll only — other
-watchers are unaffected.
+Per-project state: one WatcherManager per state root (paths.home()). The
+watcher registry (notify/watchers.json) is the source of truth for THAT root:
+`at_seconds` is stored as an ABSOLUTE fire time, so a server restart reconciles
+instead of resetting — an already-due watcher fires on startup, an expired one
+is marked. Workers carry their own root (no thread-context assumptions), so a
+global single instance safely serves every registered project.
 """
 from __future__ import annotations
 
@@ -42,8 +44,6 @@ from typing import Any
 from . import paths
 from .conditions import ConditionError, ConditionSet
 
-# shortcut: one worker thread per watcher; a slow until_command (capped at 60s
-# inside conditions.command_ok) only delays ITS OWN watcher's next poll.
 DEFAULT_POLL = 5
 DEFAULT_OUTBOX = 10
 
@@ -56,29 +56,29 @@ def _now_str() -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S %z", time.localtime())
 
 
-def _dir() -> Path:
-    d = paths.notify_dir()
+def _dir(home: Path) -> Path:
+    d = home / "notify"
     d.mkdir(parents=True, exist_ok=True)
     return d
 
 
-def _watchers_file() -> Path:
-    return _dir() / "watchers.json"
+def _watchers_file(home: Path) -> Path:
+    return _dir(home) / "watchers.json"
 
 
-def _outbox_file() -> Path:
-    return _dir() / "outbox.log"
+def _outbox_file(home: Path) -> Path:
+    return _dir(home) / "outbox.log"
 
 
-def _pending_file() -> Path:
-    return _dir() / "pending_prompts.jsonl"
+def _pending_file(home: Path) -> Path:
+    return _dir(home) / "pending_prompts.jsonl"
 
 
 # ── registry (atomic) ────────────────────────────────────────────────────────
 
-def _load_watchers() -> list[dict]:
+def _load_watchers(home: Path) -> list[dict]:
     try:
-        raw = _watchers_file().read_text()
+        raw = _watchers_file(home).read_text()
         if not raw.strip():
             return []
         data = json.loads(raw)
@@ -87,8 +87,8 @@ def _load_watchers() -> list[dict]:
         return []
 
 
-def _save_watchers(items: list[dict]) -> None:
-    p = _watchers_file()
+def _save_watchers(items: list[dict], home: Path) -> None:
+    p = _watchers_file(home)
     tmp = p.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(items, ensure_ascii=False, indent=1))
     os.replace(tmp, p)
@@ -124,10 +124,12 @@ def _wall_push(message: str) -> bool:
         return False
 
 
-def _outbox_push(wid: str, summary: str, message: str) -> None:
-    # Tier 3: append-only, always succeeds.
-    with open(_outbox_file(), "a") as fh:
-        fh.write(f"{_now_str()} | {wid} | {summary} | {message}\n")
+def _outbox_push(w: dict, summary: str, message: str, home: Path) -> None:
+    # The always-succeeds audit tier. One line per fire; every field is
+    # grep-able — the push body's meta line maps 1:1 to this:
+    #   time | project | id | condition | message
+    with open(_outbox_file(home), "a") as fh:
+        fh.write(f"{_now_str()} | {paths.project_name()} | {w['id']} | {summary} | {message}\n")
 
 
 def _summary(w: dict) -> str:
@@ -159,28 +161,43 @@ def _uri_scheme_push(prompt: str) -> bool:
         return False
 
 
-def _fire_pending_prompt(prompt: str) -> None:
+def _fire_pending_prompt(prompt: str, home: Path) -> None:
     if _uri_scheme_push(prompt):
         return  # injected directly; no pending file needed (the rule may go away)
-    with open(_pending_file(), "a") as fh:
+    with open(_pending_file(home), "a") as fh:
         fh.write(json.dumps({"ts": _now(), "prompt": prompt, "consumed": False}, ensure_ascii=False) + "\n")
 
 
-def _push(w: dict, hit_detail: str | None) -> None:
-    title = f"zoo-toolbox {w['id']}: {_summary(w)}"
+def _push(w: dict, hit_detail: str | None, home: Path) -> None:
+    """Uniform, locatable format on every channel:
+
+        title (ntfy Title / wall prefix):
+            zoo-toolbox <project> <id>: <condition summary>
+        body (ntfy message / wall rest / outbox message column):
+            <your message>
+            [id=<id> project=<project> hit=<what matched> at=<local time>]
+
+    `id`+`project` in the body map 1:1 onto outbox.log lines and the
+    `notify status` list — find any push by grepping either.
+    """
+    project = paths.project_name()
+    summary = _summary(w)
+    title = f"zoo-toolbox {project} {w['id']}: {summary}"
     body = w.get("message") or ""
+    meta = f"[id={w['id']} project={project}"
     if hit_detail:
-        body = f"{body}\n[hit: {hit_detail}]" if body else f"[hit: {hit_detail}]"
-    # outbox FIRST: it is the "always succeeds" record — delivery tiers below
-    # must never be able to delay it (wall can stall on a box with many stale
-    # terminals; a stuck delivery must not eat the audit trail).
-    _outbox_push(w["id"], _summary(w), body)
+        meta += f" hit={hit_detail}"
+    meta += f" at={_now_str()}]"
+    full = f"{body}\n{meta}" if body else meta
+    # outbox FIRST: delivery tiers below must never be able to delay the
+    # audit record (wall can stall on a box with many stale terminals).
+    _outbox_push(w, summary, full, home)
     url = _ntfy_target(w)
-    if url and not _ntfy_push(url, title, body):
+    if url and not _ntfy_push(url, title, full):
         pass  # degrade silently: outbox already has the record
-    _wall_push(f"{title} :: {body}")
+    _wall_push(f"{title} :: {full}")
     if w.get("on_fire_prompt"):
-        _fire_pending_prompt(w["on_fire_prompt"])
+        _fire_pending_prompt(w["on_fire_prompt"], home)
 
 
 # ── watcher manager ──────────────────────────────────────────────────────────
@@ -199,7 +216,10 @@ class _Watcher:
 
 
 class WatcherManager:
-    def __init__(self) -> None:
+    """All watchers of ONE state root (one project's notify/ dir)."""
+
+    def __init__(self, home: Path) -> None:
+        self.home = home
         self._watchers: dict[str, _Watcher] = {}
         self._lock = threading.Lock()
         self._seq = 0
@@ -214,7 +234,7 @@ class WatcherManager:
         the same lock, and the two must never nest."""
         to_spawn = []
         with self._lock:
-            for rec in _load_watchers():
+            for rec in _load_watchers(self.home):
                 wid = rec.get("id")
                 if not wid or rec.get("state") != "pending":
                     continue
@@ -256,12 +276,11 @@ class WatcherManager:
     def _persist(self) -> None:
         with self._lock:
             items = sorted(self._watchers.values(), key=lambda w: _seq_of(w.rec["id"]))
-        _save_watchers([w.rec for w in items])
+        _save_watchers([w.rec for w in items], self.home)
 
     # ── worker ────────────────────────────────────────────────────────
-    def _spawn(self, rec: dict) -> "_Watcher":
-        """start must return in seconds — the worker (and its pool slot)
-        only block themselves, never the caller."""
+    def _spawn(self, rec: dict) -> _Watcher:
+        """start must return in seconds — the worker only blocks itself."""
         w = self._register(rec)
         w.stop.clear()
         t = threading.Thread(target=self._loop, args=(w,), name=f"watch-{w.rec['id']}", daemon=True)
@@ -306,7 +325,7 @@ class WatcherManager:
         w.rec["state"] = "fired"
         w.rec["fired_at"] = _now()
         self._persist()
-        _push(w.rec, hit_detail)
+        _push(w.rec, hit_detail, self.home)
         w.stop.set()
 
     def _finish(self, w: _Watcher, state: str) -> None:
@@ -331,18 +350,18 @@ class WatcherManager:
         w = self._spawn(rec)
         bits = [f"watcher {rec['id']} — {_summary({**rec, '_cs': w.cs})}"]
         if rec.get("on_fire_prompt"):
-            bits.append("(on fire: phone push + pending prompt for the next conversation)")
+            bits.append("(on fire: push + pending prompt for the next conversation)")
         return " ".join(bits)
 
     def status(self) -> str:
         items = list(self._watchers.values())
-        # the registry may hold watchers of a dead process — merge those in
+        # the registry may hold records of a dead process — merge those in
         seen = {w.rec["id"] for w in items}
-        for rec in _load_watchers():
+        for rec in _load_watchers(self.home):
             if rec.get("id") not in seen:
                 items.append(_Watcher(rec, None))
         if not items:
-            return "no watchers"
+            return f"no watchers ({paths.project_name()})"
         out = []
         for w in sorted(items, key=lambda w: _seq_of(w.rec["id"])):
             r = w.rec
@@ -354,7 +373,7 @@ class WatcherManager:
         with self._lock:
             w = self._watchers.get(wid)
         if w is None:
-            for rec in _load_watchers():
+            for rec in _load_watchers(self.home):
                 if rec.get("id") == wid:
                     return f"Error: {wid} is not a live watcher (registry says {rec.get('state')})"
             return f"Error: unknown watcher id {wid}"
@@ -368,7 +387,7 @@ class WatcherManager:
 
     def outbox(self, n: int = DEFAULT_OUTBOX) -> str:
         try:
-            lines = _outbox_file().read_text().splitlines()
+            lines = _outbox_file(self.home).read_text().splitlines()
         except OSError:
             return "(outbox empty)"
         n = max(1, min(int(n), 200))
@@ -442,46 +461,56 @@ def _validate(watch: Any) -> tuple[dict, str | None]:
     return rec, None
 
 
-# ── module singleton ─────────────────────────────────────────────────────────
+# ── per-root managers ────────────────────────────────────────────────────────
 
-_mgr: WatcherManager | None = None
-_mgr_lock = threading.Lock()
+_mgrs: dict[str, WatcherManager] = {}
+_mgrs_lock = threading.Lock()
 
 
 def manager() -> WatcherManager:
-    """The process-wide manager; first use reconciles the registry (restart)."""
-    global _mgr
-    with _mgr_lock:
-        if _mgr is None:
-            m = WatcherManager()
+    """The manager for the CURRENT call's state root (paths.home()).
+
+    First use per root reconciles that project's registry (restart-safe).
+    """
+    root = paths.home()
+    with _mgrs_lock:
+        m = _mgrs.get(str(root))
+        if m is None:
+            m = WatcherManager(root)
             m.reconcile()
-            _mgr = m
-        return _mgr
+            _mgrs[str(root)] = m
+        return m
 
 
 def reset_for_tests() -> None:
-    global _mgr
-    with _mgr_lock:
-        if _mgr is not None:
-            _mgr.close()
-            _mgr = None
+    with _mgrs_lock:
+        for m in _mgrs.values():
+            m.close()
+        _mgrs.clear()
 
 
-def run(action: str, watch: dict | None = None, id: str | None = None, n: int | None = None) -> str:
+def run(action: str, watch: dict | None = None, id: str | None = None,
+        n: int | None = None, project: str | None = None) -> str:
+    """project: which project's notify/ state to use (global-instance mode;
+    the env ZOO_TOOLBOX_HOME pin always wins). See paths.py."""
     try:
-        m = manager()
-        if action == "start":
-            if not isinstance(watch, dict):
-                return "Error: action=start needs the watch object"
-            return m.start(watch)
-        if action == "status":
-            return m.status()
-        if action == "cancel":
-            if not id:
-                return "Error: action=cancel needs the watcher id"
-            return m.cancel(id)
-        if action == "outbox":
-            return m.outbox(int(n or DEFAULT_OUTBOX))
-        return "Error: action must be one of start | status | cancel | outbox"
+        err = paths.check_project(project)
+        if err:
+            return f"Error: {err}"
+        with paths.call_project(project):
+            m = manager()
+            if action == "start":
+                if not isinstance(watch, dict):
+                    return "Error: action=start needs the watch object"
+                return m.start(watch)
+            if action == "status":
+                return m.status()
+            if action == "cancel":
+                if not id:
+                    return "Error: action=cancel needs the watcher id"
+                return m.cancel(id)
+            if action == "outbox":
+                return m.outbox(int(n or DEFAULT_OUTBOX))
+            return "Error: action must be one of start | status | cancel | outbox"
     except Exception as e:  # every path returns a string; the server never dies
         return f"Error: {type(e).__name__}: {e}"

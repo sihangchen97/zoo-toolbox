@@ -32,13 +32,15 @@ host 检测/`bash -n` 预检/registry 全部保留；`wait-for.ts` 的 4MB 回�
     └── pending_prompts.jsonl                # schedule_prompt 产物，rule 消费
 ```
 
-根目录由 server env **`ZOO_TOOLBOX_HOME`** 钉死（mcp.json 里写绝对路径）；
-未设置回退 `~/.roo/toolbox`（测试用 env 指向临时目录）。代价（拍板接受）：
-项目 A 的实例看不到项目 B 的任务。
+状态根由 **`~/.roo/toolbox/projects.json`** 按项目名路由（`tmux_task`/`notify`
+的 `project=` 参数，缺省用 `default`）；server env `ZOO_TOOLBOX_HOME` 钉死时
+env 优先（`project=` 被忽略）。都没有则回退 `~/.roo/toolbox`（推送标
+`no-workspace`）。推送标题/outbox 行带 `<项目名>` + `<watcher-id>`，多项目
+互不串、可 grep 对应。
 
-## 注册（项目级，不进全局 mcp_settings.json）
+## 注册（全局单实例，各调用按 project 选工程）
 
-`<workspace>/.roo/mcp.json`（每个项目一份，进 git，热重载）：
+全局 `mcp_settings.json` 一份，无 env（路径都在 registry 里）：
 
 ```jsonc
 {
@@ -46,10 +48,7 @@ host 检测/`bash -n` 预检/registry 全部保留；`wait-for.ts` 的 4MB 回�
     "zoo-toolbox": {
       "command": "uvx",
       "args": ["--from", "git+https://github.com/sihangchen97/zoo-toolbox.git@main", "zoo-toolbox-mcp"],
-      "env": {
-        "ZOO_TOOLBOX_HOME": "/abs/path/to/<workspace>/.roo/toolbox",
-        "NTFY_URL": "https://ntfy.sh/<topic>"   // 可选；watch.topic 可按条覆盖
-      },
+      "env": { "NTFY_URL": "https://ntfy.sh/<topic>" },  // 可选；watch.topic 可按条覆盖
       "timeout": 900,
       "alwaysAllow": ["*"]
     }
@@ -57,8 +56,26 @@ host 检测/`bash -n` 预检/registry 全部保留；`wait-for.ts` 的 4MB 回�
 }
 ```
 
-`timeout: 900` = 600s 上限 + 余量。改 topic/路径 = 编辑该文件，FileSystemWatcher
-热重载自动 restartConnection。
+**registry**（`~/.roo/toolbox/projects.json`，新增工程加一行）：
+
+```jsonc
+{
+  "default": "my_zoo",
+  "projects": {
+    "my_zoo": "/abs/path/to/my_zoo",
+    "zoo-toolbox": "/vol/juneleung-solar/dev/zoo-toolbox"
+  }
+}
+```
+
+调用时 `tmux_task(..., project="zoo-toolbox")` / `notify(..., project="zoo-toolbox")`；
+未注册的名字直接报错（不静默落到 fallback，防状态写错地方）。
+`timeout: 900` = 600s 上限 + 余量。
+
+> 备选：某工程想要"永远只操作自己"，可用**项目级** `.roo/mcp.json` 注册该工程
+> 专属实例并 `env.ZOO_TOOLBOX_HOME=<ws>/.roo/toolbox`（env 优先，忽略
+> `project=`）。两种模式可混用；全局实例与某工程的专属实例同时挂着时，
+> 后者对该工程的操作会写到同一状态目录，但 watcher 编号各自独立。
 
 ## 开发
 
@@ -91,6 +108,19 @@ deps 只有 `mcp`（官方 SDK，含 MCPServer）+ `pydantic`，其余全 stdlib
 ### notify 的三级推送与 reconcile
 
 fire 顺序：**outbox（先，留痕）→ ntfy → wall → pending prompt**。
+
+**统一推送格式**（ntfy / wall / outbox.log 每条 fire 一一对应，手机通知可直接反查）：
+
+```
+title (ntfy Title / wall 前缀):
+    zoo-toolbox <project> <id>: <条件摘要>
+body (ntfy 正文 / wall 后半 / outbox 的 message 列):
+    <你写的 message>
+    [id=n3 project=zoo-toolbox hit=/abs/path/fire.txt at=2027-01-01 15:41:02 +1300]
+```
+
+`project` = `ZOO_TOOLBOX_HOME` 所在 workspace 的目录名（多项目分流不串）；
+`id` = `notify status` 列表里的 watcher 号；定位 = `grep 'id=n3' <ws>/.roo/toolbox/notify/outbox.log`。
 `watchers.json` 是真相源：`at_seconds` 存绝对 fire 时间，server 重启时
 `manager()` reconcile —— 已到期立即补发，已过期（`expires_after`）只标记
 `expired` 不 fire。`on_fire_prompt` 在 env `ZOO_URI_SCHEME` 配了就试

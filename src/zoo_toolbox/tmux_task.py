@@ -459,7 +459,23 @@ def peek(session: str, lines: int) -> str:
 # ── entry point ──────────────────────────────────────────────────────────────
 
 def run(action: str, session: str | None = None, command: str | None = None,
-        cwd: str | None = None, lines: int | None = None) -> str:
+        cwd: str | None = None, lines: int | None = None,
+        project: str | None = None) -> str:
+    """project: which project's tmux/ state dir to use (global-instance mode;
+    the env ZOO_TOOLBOX_HOME pin always wins). tmux sessions themselves live
+    in the shared host-wide namespace — only the state files are per-project."""
+    try:
+        err = paths.check_project(project)
+        if err:
+            return f"Error: {err}"
+        with paths.call_project(project):
+            return _run(action, session=session, command=command, cwd=cwd, lines=lines)
+    except Exception as e:  # every path returns a string; the server never dies
+        return f"Error: {type(e).__name__}: {e}"
+
+
+def _run(action: str, session: str | None = None, command: str | None = None,
+         cwd: str | None = None, lines: int | None = None) -> str:
     try:
         if action not in ("launch", "status", "kill", "list", "peek"):
             return "Error: action must be one of launch | status | kill | list | peek"

@@ -49,7 +49,9 @@ TMUX_TASK_DESC = (
     "When you do wait: small chunks of a few minutes, never one wait covering the whole estimated duration, "
     "never a shell sleep or repeated status calls. Stop tasks only via action=kill, never pkill/kill by "
     "name. Completed sessions are auto-cleaned after 7 days (this host only). cwd is absolute or ~ "
-    "(default: this project's root)."
+    "(default: this project's root). project: which project's state dir to use — omit when the server "
+    "is registered per-project (env pin); when running as one global instance, name it here (it must "
+    "be registered in ~/.roo/toolbox/projects.json) so each project's tasks stay separated."
 )
 
 WAIT_FOR_DESC = (
@@ -76,7 +78,12 @@ NOTIFY_DESC = (
     "end right away. status lists all watchers; cancel stops one; outbox shows the recent push log. "
     "at_seconds and at least one until_* are OR-able; a watch needs at least one of them. until_match "
     "requires until_file. Paths are absolute or ~ (the server knows no workspace). topic optionally "
-    "overrides the default NTFY_URL for this watcher (topic name or full URL)."
+    "overrides the default NTFY_URL for this watcher (topic name or full URL). project: which "
+    "project's notify/ state to use — omit when the server is registered per-project (env pin); "
+    "with one global instance, name it here (registered in ~/.roo/toolbox/projects.json). Push format (ntfy title "
+    "and body, wall, and outbox.log all identical per fire): title = 'zoo-toolbox <project> <id>: "
+    "<condition>'; body = '<message>' + a meta line '[id=<id> project=<project> hit=<what matched> "
+    "at=<local time>]'. Locate any push by grepping outbox.log (or the status list) for its id/project."
 )
 
 
@@ -85,11 +92,15 @@ def build_server() -> MCPServer:
 
     @server.tool(description=TMUX_TASK_DESC)
     def tmux_task(action: str, session: str | None = None, command: str | None = None,
-                  cwd: str | None = None, lines: int | None = None) -> str:
+                  cwd: str | None = None, lines: int | None = None,
+                  project: str | None = None) -> str:
         """action: launch | status | kill | list | peek.
 
-        session is required for all but list. lines: how many lines peek returns (default 30)."""
-        return tmux_task_mod.run(action, session=session, command=command, cwd=cwd, lines=lines)
+        session is required for all but list. lines: how many lines peek returns (default 30).
+        project: which project's state dir to use (omit = default; required to be registered
+        in ~/.roo/toolbox/projects.json when the server runs without ZOO_TOOLBOX_HOME)."""
+        return tmux_task_mod.run(action, session=session, command=command, cwd=cwd,
+                                 lines=lines, project=project)
 
     @server.tool(description=WAIT_FOR_DESC)
     def wait_for(seconds: int, until_file: list[str] | None = None,
@@ -101,9 +112,12 @@ def build_server() -> MCPServer:
 
     @server.tool(description=NOTIFY_DESC)
     def notify(action: str, watch: dict | None = None, id: str | None = None,
-               n: int | None = None) -> str:
-        """action: start (needs watch) | status | cancel (needs id) | outbox (n = lines)."""
-        return notify_mod.run(action, watch=watch, id=id, n=n)
+               n: int | None = None, project: str | None = None) -> str:
+        """action: start (needs watch) | status | cancel (needs id) | outbox (n = lines).
+
+        project: which project's notify/ state to use (omit = default; see the tool
+        description and ~/.roo/toolbox/projects.json)."""
+        return notify_mod.run(action, watch=watch, id=id, n=n, project=project)
 
     return server
 
