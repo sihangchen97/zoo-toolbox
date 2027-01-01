@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "zoo-toolbox": {
+      "command": "uvx",
+      "args": [
+        "--from",
+        "git+https://github.com/sihangchen97/zoo-toolbox.git@main",
+        "zoo-toolbox-mcp"
+      ],
+      "env": {
+        "ZOO_TOOLBOX_HOME": "/vol/juneleung-solar/dev/zoo-toolbox/.roo/toolbox"
+      },
+      "timeout": 900,
+      "alwaysAllow": ["*"]
+    }
+  }
+}
